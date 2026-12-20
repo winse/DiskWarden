@@ -1,0 +1,39 @@
+[package]
+name = "agentvault"
+version = "2.0.0"
+edition = "2021"
+description = "AgentVault — 纯 Rust 原生 AI Agent 本地存储诊断、可逆优化与可检索归档工具 (Codex / Cursor / Antigravity / OpenCode / WorkBuddy / Claude Code)"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+egui = "0.31"
+rusqlite = { version = "0.32", features = ["bundled"] }
+zstd = "0.13"
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+rayon = "1.10"
+regex = "1.11"
+sysinfo = { version = "0.32", default-features = false, features = ["system"] }
+uuid = { version = "1", features = ["v4"] }
+dirs = "5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

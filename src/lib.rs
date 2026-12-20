@@ -1,0 +1,12 @@
+pub mod adapters;
+pub mod archive;
+pub mod cli;
+pub mod config;
+pub mod diff_store;
+pub mod gui;
+pub mod models;
+pub mod optimizer;
+pub mod platform_fs;
+pub mod preflight;
+pub mod scanner;
+pub mod sqlite_diag;

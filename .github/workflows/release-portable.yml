@@ -1,4 +1,4 @@
-name: Build & Release Windows Portable
+name: Build & Release Windows Portable (Rust Native)
 
 on:
   push:
@@ -18,32 +18,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Install runtime & build dependencies
+      - name: Run Rust unit & integration tests
+        run: cargo test --verbose
+
+      - name: Build single-file Rust release executable
+        run: cargo build --release
+
+      - name: Smoke test single-file executable
+        shell: pwsh
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
-
-      - name: Run unit & integration tests
-        run: python -m unittest discover -s tests -v
-
-      - name: Build single-file Portable executable
-        run: |
-          pyinstaller --noconfirm --clean --onefile `
-            --name AgentVault `
-            --add-data "agentvault\web;agentvault\web" `
-            --collect-all zstandard `
-            --collect-all psutil `
-            agentvault_entry.py
-
-      - name: Smoke test Portable executable
-        run: |
-          .\dist\AgentVault.exe --help
-          .\dist\AgentVault.exe scan --json > $null
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\agentvault.exe dist\AgentVault.exe
+          .\dist\AgentVault.exe --help | Out-Host
+          .\dist\AgentVault.exe drives --json | Out-Null
 
       - name: Package Portable ZIP archive
         shell: pwsh
@@ -65,15 +55,16 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'portable-latest' }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && format('AgentVault {0} (Windows Portable)', github.ref_name) || 'AgentVault Windows Portable (Latest)' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && format('AgentVault {0} (Windows Native)', github.ref_name) || 'AgentVault Windows Native (Latest)' }}
           make_latest: true
           generate_release_notes: true
           body: |
-            ## AgentVault Windows Portable（免安装便携版）
+            ## AgentVault Windows Native（纯 Rust 单文件版）
 
-            - **开箱即用**：已内置 Python 运行时、`zstandard`、`psutil` 与本地 Web UI，无需安装 Python。
-            - **便携存储**：双击 `AgentVault.exe` 自动启动本地控制台并打开浏览器，归档库与操作历史默认保存在程序同级 `data/` 目录。
-            - **命令行模式**：也支持直接运行 `AgentVault.exe scan`、`AgentVault.exe archive sync` 等全部 CLI 子命令。
+            - **单程序搞定**：原生 `egui` 深色桌面窗，无需浏览器、无本地 HTTP 端口、零外部依赖。
+            - **极速多线程盘点**：覆盖 Codex / Cursor / Antigravity / OpenCode / WorkBuddy / Claude Code 六大工具与 SQLite 热点剖析。
+            - **可逆优化与跨工具归档**：支持安全隔离清理、跨盘迁移 Junction、NTFS 压缩、SQLite VACUUM 以及 Zstd + FTS5 全文检索。
+            - **同 exe 内置 CLI**：双击打开桌面端，传参如 `AgentVault.exe scan` / `AgentVault.exe drives` 即运行命令行模式。
           files: |
             dist/AgentVault.exe
             AgentVault-Windows-x64-Portable.zip
