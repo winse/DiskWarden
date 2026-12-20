@@ -5,10 +5,14 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
 from .models import DiffItem, DiffReport
+
+_DIFF_ITEM_FIELDS = {f.name for f in dataclass_fields(DiffItem)}
+_UNDOABLE_STRATEGIES = {"ntfs_compress", "safe_quarantine", "relocate_junction"}
 
 
 class DiffStore:
@@ -111,7 +115,7 @@ class DiffStore:
             return False
         changed = False
         for item in report.items:
-            if item.strategy == "ntfs_compress" and item.status == "success":
+            if item.strategy in _UNDOABLE_STRATEGIES and item.status == "success":
                 item.undone = True
                 changed = True
         if changed:
@@ -120,7 +124,10 @@ class DiffStore:
 
     @staticmethod
     def _from_dict(data: Dict[str, Any]) -> DiffReport:
-        items = [DiffItem(**i) for i in data.get("items", [])]
+        items = [
+            DiffItem(**{k: v for k, v in i.items() if k in _DIFF_ITEM_FIELDS})
+            for i in data.get("items", [])
+        ]
         return DiffReport(
             operation_id=data["operation_id"],
             created_at=data["created_at"],

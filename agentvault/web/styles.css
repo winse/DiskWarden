@@ -252,6 +252,28 @@ body {
   color: var(--text); padding: 10px 16px; border-radius: 8px; font-size: 13px;
 }
 
+.dest-bar {
+  padding: 10px 14px;
+  margin-bottom: 14px;
+}
+.dest-bar-row {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.drive-chips {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.drive-chip {
+  background: var(--surface-2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 6px;
+  padding: 4px 9px; font-size: 11px; font-weight: 600; cursor: pointer;
+}
+.drive-chip:hover { border-color: var(--primary); color: #60a5fa; }
+.drive-chip.low { border-color: rgba(239,68,68,0.45); color: #fca5a5; }
+.badge-stack {
+  display: flex; flex-wrap: wrap; gap: 5px; align-items: center;
+}
+.badge-stack .badge { white-space: normal; line-height: 1.35; }
+
 @media (max-width: 960px) {
   .kpi-grid { grid-template-columns: repeat(2, 1fr); }
   .archive-split { grid-template-columns: 1fr; }

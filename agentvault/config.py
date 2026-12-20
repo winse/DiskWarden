@@ -6,7 +6,7 @@ import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 
 def is_frozen() -> bool:
@@ -37,7 +37,9 @@ class AgentVaultConfig:
     """全局运行配置."""
 
     data_dir: Path = field(default_factory=default_data_dir)
+    quarantine_dir: Optional[Path] = None
     tool_path_overrides: Dict[str, Path] = field(default_factory=dict)
+    extra_root_overrides: Dict[str, List[Path]] = field(default_factory=dict)
     large_file_threshold_bytes: int = 10 * 1024 * 1024
     max_large_files_per_subdir: int = 20
     vacuum_free_space_multiplier: float = 1.2
@@ -48,10 +50,24 @@ class AgentVaultConfig:
     def __post_init__(self) -> None:
         self.data_dir = Path(self.data_dir).expanduser().resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        if self.quarantine_dir is not None:
+            self.quarantine_dir = Path(self.quarantine_dir).expanduser().resolve()
+        else:
+            env_q = os.environ.get("AGENTVAULT_QUARANTINE_DIR")
+            if env_q:
+                self.quarantine_dir = Path(env_q).expanduser().resolve()
         normalized: Dict[str, Path] = {}
         for k, v in self.tool_path_overrides.items():
             normalized[k.lower()] = Path(v).expanduser().resolve()
         self.tool_path_overrides = normalized
+        norm_extra: Dict[str, List[Path]] = {}
+        for k, paths in self.extra_root_overrides.items():
+            norm_extra[k.lower()] = [Path(p).expanduser().resolve() for p in paths]
+        self.extra_root_overrides = norm_extra
+
+    @property
+    def resolved_quarantine_dir(self) -> Path:
+        return self.quarantine_dir if self.quarantine_dir is not None else (self.data_dir / "quarantine")
 
     @property
     def archive_db_path(self) -> Path:
@@ -68,3 +84,6 @@ class AgentVaultConfig:
 
     def get_override(self, tool_id: str) -> Optional[Path]:
         return self.tool_path_overrides.get(tool_id.lower())
+
+    def get_extra_overrides(self, tool_id: str) -> Optional[List[Path]]:
+        return self.extra_root_overrides.get(tool_id.lower())

@@ -22,7 +22,8 @@ from .config import AgentVaultConfig
 from .diff_store import DiffStore
 from .models import AssetNode, OptimizationTarget
 from .optimizer import InPlaceOptimizer, PreflightBlockedError
-from .scanner import AssetScanner
+from .platform_fs import list_disk_drives
+from .scanner import AssetScanner, _summarize_tool_metrics
 
 
 def _resolve_web_dir() -> Path:
@@ -101,6 +102,8 @@ class AgentVaultService:
             self._scan_progress_opt = include_optional
 
         done_reclaimable: Dict[str, int] = {}
+        done_safe: Dict[str, int] = {}
+        done_alerts: Dict[str, int] = {}
 
         def _on_tool_done(node: AssetNode, reclaimable: int) -> None:
             node_dict = node.to_dict()
@@ -108,6 +111,9 @@ class AgentVaultService:
             for child in node_dict.get("children") or []:
                 child["scanning"] = False
             done_reclaimable[node.tool_id] = reclaimable
+            s_bytes, alerts = _summarize_tool_metrics(node)
+            done_safe[node.tool_id] = s_bytes
+            done_alerts[node.tool_id] = alerts
 
             with self._progress_lock:
                 prog = self._scan_progress
@@ -126,6 +132,8 @@ class AgentVaultService:
                 prog["total_logical_bytes"] = sum(int(t.get("logical_bytes") or 0) for t in tools)
                 prog["total_disk_bytes"] = sum(int(t.get("disk_bytes") or 0) for t in tools)
                 prog["total_reclaimable_sqlite_bytes"] = sum(done_reclaimable.values())
+                prog["total_safe_cleanup_bytes"] = sum(done_safe.values())
+                prog["bloat_alert_count"] = sum(done_alerts.values())
                 prog["in_progress"] = any(t.get("scanning") for t in tools)
 
         try:
@@ -261,14 +269,24 @@ class AgentVaultService:
             return self._run_scan(include_optional)
 
 
-def _parse_targets(raw_targets: List[Dict[str, Any]]) -> List[OptimizationTarget]:
+def _parse_targets(raw_targets: List[Dict[str, Any]], default_quarantine: Optional[str] = None) -> List[OptimizationTarget]:
     targets: List[OptimizationTarget] = []
     for item in raw_targets:
+        strat = str(item.get("strategy", "ntfs_compress"))
+        dest = item.get("destination")
+        if dest is not None:
+            dest = str(dest).strip() or None
+        if strat == "safe_quarantine" and not dest and default_quarantine:
+            dest = default_quarantine
+        est = item.get("estimated_bytes")
         targets.append(
             OptimizationTarget(
                 path=str(item["path"]),
                 tool_id=str(item.get("tool_id", "unknown")),
-                strategy=str(item.get("strategy", "ntfs_compress")),
+                strategy=strat,
+                destination=dest,
+                clear_children_only=bool(item.get("clear_children_only", False)),
+                estimated_bytes=int(est) if est is not None else None,
             )
         )
     return targets
@@ -340,6 +358,13 @@ def create_server(
             try:
                 if path == "/api/health":
                     self._send_json({"status": "ok"})
+                elif path == "/api/drives":
+                    self._send_json(
+                        {
+                            "drives": list_disk_drives(),
+                            "default_quarantine_dir": str(service.config.resolved_quarantine_dir),
+                        }
+                    )
                 elif path == "/api/scan":
                     include_opt = qs.get("include_optional", ["false"])[0].lower() == "true"
                     force = qs.get("refresh", ["false"])[0].lower() == "true"
@@ -407,18 +432,24 @@ def create_server(
             try:
                 body = self._read_json_body()
                 if path == "/api/preflight":
-                    targets = _parse_targets(body.get("targets", []))
+                    q_dir = str(body.get("quarantine_dir") or "").strip() or None
+                    targets = _parse_targets(body.get("targets", []), default_quarantine=q_dir)
                     report = service.optimizer.preflight(targets)
                     self._send_json(report.to_dict())
                 elif path == "/api/optimize":
-                    targets = _parse_targets(body.get("targets", []))
+                    q_dir = str(body.get("quarantine_dir") or "").strip() or None
+                    targets = _parse_targets(body.get("targets", []), default_quarantine=q_dir)
                     dry_run = bool(body.get("dry_run", False))
                     report = service.optimizer.execute(targets, dry_run=dry_run)
+                    if not dry_run:
+                        service._scan_cache = None
                     self._send_json(report.to_dict())
                 elif path == "/api/undo":
                     op_id = str(body.get("operation_id", ""))
                     dry_run = bool(body.get("dry_run", False))
                     report = service.optimizer.undo_operation(op_id, dry_run=dry_run)
+                    if not dry_run:
+                        service._scan_cache = None
                     self._send_json(report.to_dict())
                 elif path == "/api/archive/sync":
                     tool_ids = body.get("tool_ids")

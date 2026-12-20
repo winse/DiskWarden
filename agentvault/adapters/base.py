@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, List, Optional
@@ -21,6 +21,21 @@ class SubdirSpec:
     rel_path: str
     description: str
     recommended_strategies: List[str]
+    cleanup_tier: str = ""  # "" | "safe" | "review"
+    clear_children_only: bool = False
+
+
+@dataclass
+class ExtraRootSpec:
+    """工具位于主目录之外的关联缓存/安装残留/伴生数据目录声明."""
+
+    name: str
+    path: Path
+    description: str
+    recommended_strategies: List[str]
+    cleanup_tier: str = ""  # "" | "safe" | "review"
+    clear_children_only: bool = False
+    subdirs: List[SubdirSpec] = field(default_factory=list)
 
 
 class BaseToolAdapter(ABC):
@@ -44,6 +59,31 @@ class BaseToolAdapter(ABC):
     @abstractmethod
     def core_subdirs(self) -> List[SubdirSpec]:
         """返回该工具的核心子目录配置（按工具 -> 核心子目录 -> 大文件分层）."""
+
+    def core_subdirs_for(self, root: Path) -> List[SubdirSpec]:
+        """根据实际解析到的根路径返回适配的子目录配置（兼容旧版覆盖路径）."""
+        return self.core_subdirs()
+
+    def default_extra_roots(self) -> List[ExtraRootSpec]:
+        """返回主目录之外的关联存储/缓存/更新残留路径（多根目录支持）."""
+        return []
+
+    def resolve_extra_roots(self, config: AgentVaultConfig) -> List[ExtraRootSpec]:
+        """解析工具的附加根目录；单测使用 tool_path_overrides 时保持隔离不误扫宿主目录."""
+        extra_override = config.get_extra_overrides(self.tool_id)
+        if extra_override is not None:
+            return [
+                ExtraRootSpec(
+                    name=p.name,
+                    path=p,
+                    description="自定义附加目录",
+                    recommended_strategies=["ntfs_compress"],
+                )
+                for p in extra_override
+            ]
+        if config.get_override(self.tool_id) is not None:
+            return []
+        return self.default_extra_roots()
 
     def root_level_sqlite_patterns(self) -> List[str]:
         """位于工具根目录下的关键 SQLite 文件 glob 模式."""
@@ -89,6 +129,12 @@ class BaseToolAdapter(ABC):
         if os.name == "nt":
             return Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
         return Path.home() / ".config"
+
+    @staticmethod
+    def appdata_local() -> Path:
+        if os.name == "nt":
+            return Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+        return Path.home() / ".local" / "share"
 
     @staticmethod
     def local_share() -> Path:

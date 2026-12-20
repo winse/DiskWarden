@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import os
 import shutil
+import string
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, NamedTuple, Tuple
+from typing import Any, Dict, Iterator, List, NamedTuple, Tuple
 
+FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
 FILE_ATTRIBUTE_COMPRESSED = 0x00000800
 INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
 INVALID_FILE_SIZE = 0xFFFFFFFF
@@ -96,6 +99,7 @@ class TreeEntry(NamedTuple):
     size: int
     disk_bytes: int
     compressed: bool
+    mtime: float = 0.0
 
 
 def _attributes_of(st: os.stat_result) -> int:
@@ -114,6 +118,21 @@ def _compressed_disk_bytes(path: str, fallback: int) -> int:
     return (high.value << 32) | low
 
 
+def is_reparse_point(path: Path) -> bool:
+    """判断路径是否为符号链接或 Windows NTFS 目录联接 (Junction / ReparsePoint)."""
+    try:
+        if path.is_symlink():
+            return True
+        if _kernel32 is not None:
+            attrs = _kernel32.GetFileAttributesW(str(path))
+            if attrs != INVALID_FILE_ATTRIBUTES and bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT):
+                return True
+        st = os.lstat(path)
+        return bool(_attributes_of(st) & FILE_ATTRIBUTE_REPARSE_POINT)
+    except OSError:
+        return False
+
+
 def iter_tree_entries(root: Path) -> Iterator[TreeEntry]:
     """单次 os.scandir 深度遍历，yield 每个文件的体积与压缩状态.
 
@@ -123,8 +142,8 @@ def iter_tree_entries(root: Path) -> Iterator[TreeEntry]:
     对普通文件，磁盘占用与逻辑大小一致（GetCompressedFileSizeW 亦返回逻辑大小），
     仅压缩文件才需要逐文件查询真实分配尺寸。
 
-    修复符号链接/目录联接（junction）导致的递归环路：`follow_symlinks=False`
-    时重解析点不会被当作目录继续下潜。
+    同时显式拦截 Windows NTFS Directory Junction（FILE_ATTRIBUTE_REPARSE_POINT），
+    防止目录联接导致双倍计数或递归死循环。
     """
     stack: list[str] = [str(root)]
     while stack:
@@ -133,14 +152,17 @@ def iter_tree_entries(root: Path) -> Iterator[TreeEntry]:
             with os.scandir(current) as entries:
                 for entry in entries:
                     try:
+                        st = entry.stat(follow_symlinks=False)
+                        attrs = _attributes_of(st)
+                        if attrs & FILE_ATTRIBUTE_REPARSE_POINT:
+                            continue
                         if entry.is_dir(follow_symlinks=False):
                             stack.append(entry.path)
                             continue
-                        st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
                     size = st.st_size
-                    compressed = bool(_attributes_of(st) & FILE_ATTRIBUTE_COMPRESSED)
+                    compressed = bool(attrs & FILE_ATTRIBUTE_COMPRESSED)
                     disk = _compressed_disk_bytes(entry.path, size) if compressed else size
                     yield TreeEntry(
                         dir=current,
@@ -149,6 +171,7 @@ def iter_tree_entries(root: Path) -> Iterator[TreeEntry]:
                         size=size,
                         disk_bytes=disk,
                         compressed=compressed,
+                        mtime=st.st_mtime,
                     )
         except OSError:
             # 权限不足或目录已被删除：跳过该分支而非中断整次扫描
@@ -214,3 +237,110 @@ def format_bytes(num_bytes: int) -> str:
             return f"{sign}{value:.2f} {unit}"
         value /= 1024.0
     return f"{sign}{value:.2f} TB"
+
+
+def same_volume(path_a: Path, path_b: Path) -> bool:
+    """判断两个路径是否位于同一盘符/挂载点."""
+    if os.name == "nt":
+        drive_a = os.path.splitdrive(str(path_a.resolve()))[0].upper()
+        drive_b = os.path.splitdrive(str(path_b.resolve()))[0].upper()
+        return bool(drive_a) and drive_a == drive_b
+    try:
+        probe_a = path_a
+        while not probe_a.exists() and probe_a.parent != probe_a:
+            probe_a = probe_a.parent
+        probe_b = path_b
+        while not probe_b.exists() and probe_b.parent != probe_b:
+            probe_b = probe_b.parent
+        return os.stat(probe_a).st_dev == os.stat(probe_b).st_dev
+    except OSError:
+        return False
+
+
+def move_path_cross_volume(src: Path, dst: Path) -> None:
+    """支持同盘原子移动与跨盘安全复制+删除（保留符号链接，不跟随 NTFS Junction）."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if same_volume(src, dst):
+        os.replace(src, dst) if (src.is_file() and not dst.is_dir()) else shutil.move(str(src), str(dst))
+        return
+
+    if is_reparse_point(src):
+        # 对重解析点仅安全移除，避免跨盘拷贝重复实体
+        remove_directory_junction(src)
+        return
+
+    if src.is_dir():
+        shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+        shutil.rmtree(src)
+    else:
+        shutil.copy2(src, dst)
+        src.unlink()
+
+
+def create_directory_junction(link_path: Path, target_path: Path) -> None:
+    """在 Windows 下创建 NTFS 目录联接 (mklink /J)，非 Windows 下创建目录符号链接."""
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link_path), str(target_path)],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()
+            raise OSError(f"创建 NTFS Junction 失败 (exit={proc.returncode}): {err}")
+    else:
+        os.symlink(str(target_path), str(link_path), target_is_directory=True)
+
+
+def remove_directory_junction(link_path: Path) -> None:
+    """安全移除目录联接或符号链接，绝不删除其指向的目标目录数据."""
+    if not is_reparse_point(link_path):
+        raise OSError(f"路径并非目录联接或符号链接，拒绝卸载: {link_path}")
+    if os.name == "nt":
+        # Windows 下对 NTFS Junction 使用 os.rmdir 仅删除重解析点自身
+        try:
+            os.rmdir(link_path)
+        except OSError:
+            link_path.unlink()
+    else:
+        link_path.unlink()
+
+
+def list_disk_drives() -> List[Dict[str, Any]]:
+    """枚举当前系统可用磁盘分区与剩余空间（供跨盘迁移 / 隔离区选盘使用）."""
+    drives: List[Dict[str, Any]] = []
+    if os.name == "nt":
+        for letter in string.ascii_uppercase:
+            root = Path(f"{letter}:\\")
+            if not root.exists():
+                continue
+            try:
+                usage = shutil.disk_usage(root)
+            except OSError:
+                continue
+            drives.append(
+                {
+                    "drive": f"{letter}:",
+                    "root": str(root),
+                    "total_bytes": usage.total,
+                    "free_bytes": usage.free,
+                    "used_percent": round((usage.used / usage.total) * 100.0, 1) if usage.total > 0 else 0.0,
+                }
+            )
+    else:
+        root = Path("/")
+        try:
+            usage = shutil.disk_usage(root)
+            drives.append(
+                {
+                    "drive": "/",
+                    "root": "/",
+                    "total_bytes": usage.total,
+                    "free_bytes": usage.free,
+                    "used_percent": round((usage.used / usage.total) * 100.0, 1) if usage.total > 0 else 0.0,
+                }
+            )
+        except OSError:
+            pass
+    return drives

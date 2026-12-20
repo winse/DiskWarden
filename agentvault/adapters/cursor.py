@@ -1,4 +1,4 @@
-"""Cursor 适配器：目录盘点与 state.vscdb 只读对话解析."""
+"""Cursor 适配器：多根目录盘点与 state.vscdb 流式只读对话解析（防 OOM）."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import Any, Dict, Iterator, List
 from urllib.parse import quote
 
 from ..models import MessageRecord, SessionRecord
-from .base import BaseToolAdapter, SubdirSpec
+from .base import BaseToolAdapter, ExtraRootSpec, SubdirSpec
 
 
 class CursorAdapter(BaseToolAdapter):
@@ -20,39 +20,150 @@ class CursorAdapter(BaseToolAdapter):
 
     def default_root_path(self) -> Path:
         if os.name == "nt":
-            return self.appdata_roaming() / "Cursor" / "User"
-        if os.uname().sysname == "Darwin":
-            return self.home_dir() / "Library" / "Application Support" / "Cursor" / "User"
-        return self.appdata_roaming() / "Cursor" / "User"
+            return self.appdata_roaming() / "Cursor"
+        if hasattr(os, "uname") and os.uname().sysname == "Darwin":
+            return self.home_dir() / "Library" / "Application Support" / "Cursor"
+        return self.appdata_roaming() / "Cursor"
 
     def core_subdirs(self) -> List[SubdirSpec]:
         return [
             SubdirSpec(
                 name="globalStorage",
-                rel_path="globalStorage",
-                description="全局状态库（核心大头 state.vscdb）",
+                rel_path="User/globalStorage",
+                description="全局状态库（核心大头 state.vscdb，含 agentKv/bubbleId）",
                 recommended_strategies=["sqlite_vacuum", "ntfs_compress"],
+                cleanup_tier="review",
+            ),
+            SubdirSpec(
+                name="snapshots",
+                rel_path="snapshots",
+                description="代码库与 Agent 检查点快照（含大型 Git pack 与残留 .tmp，关闭后可安全隔离）",
+                recommended_strategies=["safe_quarantine", "ntfs_compress"],
+                cleanup_tier="safe",
+                clear_children_only=True,
             ),
             SubdirSpec(
                 name="workspaceStorage",
-                rel_path="workspaceStorage",
+                rel_path="User/workspaceStorage",
                 description="各工作区独立状态与上下文缓存",
                 recommended_strategies=["ntfs_compress", "sqlite_vacuum"],
+                cleanup_tier="review",
+            ),
+            SubdirSpec(
+                name="CachedData",
+                rel_path="CachedData",
+                description="V8 字节码编译缓存（可自动重建）",
+                recommended_strategies=["safe_quarantine"],
+                cleanup_tier="safe",
+                clear_children_only=True,
             ),
             SubdirSpec(
                 name="History",
-                rel_path="History",
+                rel_path="User/History",
                 description="本地文件编辑历史快照",
                 recommended_strategies=["ntfs_compress"],
+                cleanup_tier="review",
+            ),
+            SubdirSpec(
+                name="WebStorage",
+                rel_path="WebStorage",
+                description="Electron WebView 缓存",
+                recommended_strategies=["safe_quarantine"],
+                cleanup_tier="safe",
+                clear_children_only=True,
+            ),
+            SubdirSpec(
+                name="CachedExtensionVSIXs",
+                rel_path="CachedExtensionVSIXs",
+                description="已安装扩展缓存包",
+                recommended_strategies=["safe_quarantine"],
+                cleanup_tier="safe",
+                clear_children_only=True,
+            ),
+        ]
+
+    def core_subdirs_for(self, root: Path) -> List[SubdirSpec]:
+        """兼容旧版 --override cursor=.../Cursor/User 与新版 .../Cursor 两种根路径."""
+        if (root / "globalStorage").exists() and not (root / "User" / "globalStorage").exists():
+            return [
+                SubdirSpec(
+                    name="globalStorage",
+                    rel_path="globalStorage",
+                    description="全局状态库（核心大头 state.vscdb）",
+                    recommended_strategies=["sqlite_vacuum", "ntfs_compress"],
+                    cleanup_tier="review",
+                ),
+                SubdirSpec(
+                    name="workspaceStorage",
+                    rel_path="workspaceStorage",
+                    description="各工作区独立状态与上下文缓存",
+                    recommended_strategies=["ntfs_compress", "sqlite_vacuum"],
+                    cleanup_tier="review",
+                ),
+                SubdirSpec(
+                    name="History",
+                    rel_path="History",
+                    description="本地文件编辑历史快照",
+                    recommended_strategies=["ntfs_compress"],
+                    cleanup_tier="review",
+                ),
+            ]
+        return self.core_subdirs()
+
+    def default_extra_roots(self) -> List[ExtraRootSpec]:
+        return [
+            ExtraRootSpec(
+                name=".cursor",
+                path=self.home_dir() / ".cursor",
+                description="扩展、项目 Agent Transcript 与 AI 追踪目录 (~/.cursor)",
+                recommended_strategies=["ntfs_compress"],
+                cleanup_tier="review",
+                subdirs=[
+                    SubdirSpec(
+                        name="extensions",
+                        rel_path="extensions",
+                        description="已安装扩展（注意排查同扩展多版本并存）",
+                        recommended_strategies=["ntfs_compress"],
+                    ),
+                    SubdirSpec(
+                        name="projects",
+                        rel_path="projects",
+                        description="项目级 Agent Transcript (.jsonl) 与截图",
+                        recommended_strategies=["ntfs_compress"],
+                        cleanup_tier="review",
+                    ),
+                    SubdirSpec(
+                        name="ai-tracking",
+                        rel_path="ai-tracking",
+                        description="AI 代码生成追踪库",
+                        recommended_strategies=["ntfs_compress"],
+                    ),
+                    SubdirSpec(
+                        name="browser-logs",
+                        rel_path="browser-logs",
+                        description="内置浏览器日志",
+                        recommended_strategies=["safe_quarantine"],
+                        cleanup_tier="safe",
+                        clear_children_only=True,
+                    ),
+                ],
+            ),
+            ExtraRootSpec(
+                name="cursor-agent",
+                path=self.appdata_local() / "cursor-agent",
+                description="Cursor Agent 本地版本缓存",
+                recommended_strategies=["ntfs_compress"],
+                cleanup_tier="review",
             ),
         ]
 
     def discover_conversation_sources(self, root: Path) -> List[Path]:
         sources: List[Path] = []
-        global_db = root / "globalStorage" / "state.vscdb"
+        user_dir = root / "User" if (root / "User" / "globalStorage").exists() else root
+        global_db = user_dir / "globalStorage" / "state.vscdb"
         if global_db.is_file():
             sources.append(global_db)
-        ws_dir = root / "workspaceStorage"
+        ws_dir = user_dir / "workspaceStorage"
         if ws_dir.is_dir():
             for vscdb in sorted(ws_dir.glob("*/state.vscdb")):
                 if vscdb.is_file():
@@ -85,11 +196,9 @@ class CursorAdapter(BaseToolAdapter):
                 for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()
             }
 
-            # 1) cursorDiskKV: 现代 Cursor 的 composerData:* 与 bubbleId:* 存储
             if "cursorDiskKV" in tables:
-                yield from self._parse_cursor_disk_kv(cur, source_path, project_path, fallback_ts)
+                yield from self._parse_cursor_disk_kv(con, source_path, project_path, fallback_ts)
 
-            # 2) ItemTable: 工作区级 aiService.prompts / workbench.panel.aichat.view.aichat.chatdata
             if "ItemTable" in tables:
                 yield from self._parse_item_table(cur, source_path, project_path, fallback_ts)
         except sqlite3.Error:
@@ -114,38 +223,22 @@ class CursorAdapter(BaseToolAdapter):
 
     def _parse_cursor_disk_kv(
         self,
-        cur: sqlite3.Cursor,
+        con: sqlite3.Connection,
         source_path: Path,
         project_path: str,
         fallback_ts: str,
     ) -> Iterator[SessionRecord]:
-        bubbles_by_composer: Dict[str, List[Dict[str, Any]]] = {}
+        """按 composerId 索引范围流式读取 bubbleId:*，避免一次性把百万条记录读爆内存."""
+        comp_cur = con.cursor()
+        bubble_cur = con.cursor()
         try:
-            for key, raw_val in cur.execute(
-                "SELECT key, value FROM cursorDiskKV WHERE key LIKE 'bubbleId:%';"
-            ):
-                parts = str(key).split(":")
-                if len(parts) < 3:
-                    continue
-                composer_id = parts[1]
-                val_str = raw_val.decode("utf-8", errors="replace") if isinstance(raw_val, bytes) else str(raw_val)
-                try:
-                    obj = json.loads(val_str)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(obj, dict):
-                    bubbles_by_composer.setdefault(composer_id, []).append(obj)
+            composer_iter = comp_cur.execute(
+                "SELECT key, value FROM cursorDiskKV WHERE key >= 'composerData:' AND key < 'composerData;';"
+            )
         except sqlite3.Error:
-            pass
+            return
 
-        try:
-            rows = cur.execute(
-                "SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%';"
-            ).fetchall()
-        except sqlite3.Error:
-            rows = []
-
-        for key, raw_val in rows:
+        for key, raw_val in composer_iter:
             composer_id = str(key).split(":", 1)[1]
             val_str = raw_val.decode("utf-8", errors="replace") if isinstance(raw_val, bytes) else str(raw_val)
             raw_bytes = len(val_str.encode("utf-8", errors="ignore"))
@@ -162,18 +255,39 @@ class CursorAdapter(BaseToolAdapter):
 
             messages: List[MessageRecord] = []
             raw_msgs = data.get("conversation") or data.get("messages") or []
-            if not raw_msgs and composer_id in bubbles_by_composer:
-                raw_msgs = bubbles_by_composer[composer_id]
 
-            for idx, item in enumerate(raw_msgs):
-                if not isinstance(item, dict):
-                    continue
-                role = self._map_cursor_role(item.get("type") or item.get("role"))
-                text = self._extract_text(item)
-                if not text:
-                    continue
-                ts = self.normalize_timestamp(item.get("timestamp") or item.get("createdAt"), updated_at)
-                messages.append(MessageRecord(role=role, content=text, timestamp=ts, seq=idx))
+            if not raw_msgs:
+                prefix = f"bubbleId:{composer_id}:"
+                upper = f"bubbleId:{composer_id};"
+                try:
+                    for _bkey, braw in bubble_cur.execute(
+                        "SELECT key, value FROM cursorDiskKV WHERE key >= ? AND key < ?;",
+                        (prefix, upper),
+                    ):
+                        bstr = braw.decode("utf-8", errors="replace") if isinstance(braw, bytes) else str(braw)
+                        raw_bytes += len(bstr.encode("utf-8", errors="ignore"))
+                        try:
+                            bobj = json.loads(bstr)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(bobj, dict):
+                            role = self._map_cursor_role(bobj.get("type") or bobj.get("role"))
+                            text = self._extract_text(bobj)
+                            if text:
+                                ts = self.normalize_timestamp(bobj.get("timestamp") or bobj.get("createdAt"), updated_at)
+                                messages.append(MessageRecord(role=role, content=text, timestamp=ts, seq=len(messages)))
+                except sqlite3.Error:
+                    pass
+            else:
+                for idx, item in enumerate(raw_msgs):
+                    if not isinstance(item, dict):
+                        continue
+                    role = self._map_cursor_role(item.get("type") or item.get("role"))
+                    text = self._extract_text(item)
+                    if not text:
+                        continue
+                    ts = self.normalize_timestamp(item.get("timestamp") or item.get("createdAt"), updated_at)
+                    messages.append(MessageRecord(role=role, content=text, timestamp=ts, seq=idx))
 
             if messages:
                 yield SessionRecord(

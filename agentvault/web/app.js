@@ -6,6 +6,16 @@ const state = {
   expandedNodes: new Set(),
   treeInitialized: false,
   pollTimer: null,
+  drives: [],
+  defaultQuarantineDir: "",
+};
+
+const STRATEGY_LABELS = {
+  ntfs_compress: "NTFS 透明压缩 (可逆)",
+  ntfs_decompress: "NTFS 解压还原",
+  sqlite_vacuum: "SQLite 原地 VACUUM",
+  safe_quarantine: "安全移入隔离区 (可一键还原)",
+  relocate_junction: "跨盘迁移 + Junction (可还原)",
 };
 
 function fmtBytes(bytes) {
@@ -53,6 +63,43 @@ document.querySelectorAll(".tab").forEach((btn) => {
     if (btn.dataset.tab === "archive") loadArchiveList();
   });
 });
+
+async function loadDrives() {
+  try {
+    const data = await api("/api/drives");
+    state.drives = data.drives || [];
+    state.defaultQuarantineDir = data.default_quarantine_dir || "";
+    const chips = document.getElementById("drive-chips");
+    if (!chips) return;
+    chips.innerHTML = state.drives.map((d) => {
+      const freeGb = (d.free_bytes / (1024 ** 3)).toFixed(1);
+      const cls = d.free_bytes < 20 * (1024 ** 3) ? "drive-chip low" : "drive-chip";
+      const sep = d.root.endsWith("\\") || d.root.endsWith("/") ? "" : "\\";
+      const targetPath = `${d.root}${sep}AgentVault-Storage`;
+      return `<button type="button" class="${cls}" data-target="${esc(targetPath)}" title="点击设为目标盘基目录">${esc(d.drive)} 剩 ${freeGb} GB</button>`;
+    }).join("");
+
+    // 若输入框为空，自动填入非 C 盘中剩余空间最大的分区作为推荐目标
+    const input = document.getElementById("input-dest-base");
+    if (input && !input.value) {
+      const nonC = state.drives
+        .filter((d) => d.drive.toUpperCase() !== "C:")
+        .sort((a, b) => b.free_bytes - a.free_bytes);
+      if (nonC.length > 0) {
+        const best = nonC[0];
+        const sep = best.root.endsWith("\\") || best.root.endsWith("/") ? "" : "\\";
+        input.value = `${best.root}${sep}AgentVault-Storage`;
+      }
+    }
+
+    chips.querySelectorAll(".drive-chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (input) input.value = btn.dataset.target;
+        showToast(`已设置目标基目录: ${btn.dataset.target}`);
+      });
+    });
+  } catch (_e) {}
+}
 
 function stopScanPoll() {
   if (state.pollTimer) {
@@ -130,9 +177,15 @@ function applyReport(report, preserveSelection = false) {
   document.getElementById("kpi-saved-ntfs").textContent = allStillLoading
     ? "正在统计大目录占用..."
     : `当前压缩已省 ${fmtBytes(saved)}`;
-  document.getElementById("kpi-reclaimable").textContent = allStillLoading
+
+  const safeBytes = report.total_safe_cleanup_bytes || 0;
+  const alerts = report.bloat_alert_count || 0;
+  document.getElementById("kpi-safe-cleanup").textContent = allStillLoading
     ? "--"
-    : fmtBytes(report.total_reclaimable_sqlite_bytes);
+    : fmtBytes(safeBytes);
+  document.getElementById("kpi-reclaimable-sub").textContent = allStillLoading
+    ? "正在扫描 SQLite 与异常膨胀..."
+    : `SQLite 空闲页 ${fmtBytes(report.total_reclaimable_sqlite_bytes || 0)} · 异常告警 ${alerts} 项`;
   document.getElementById("kpi-tools-count").textContent = `已检测到 ${detected} / ${report.tools.length} 个工具目录`;
 
   if (isScanning) {
@@ -163,6 +216,14 @@ function collectExpandableIds(tools) {
   return ids;
 }
 
+function defaultStrategyFor(node) {
+  if (node.cleanup_tier === "safe") return "safe_quarantine";
+  if (node.is_sqlite && node.sqlite_health && node.sqlite_health.reclaimable_bytes > 0) {
+    return "sqlite_vacuum";
+  }
+  return "ntfs_compress";
+}
+
 function renderScannerTree(tools) {
   const tbody = document.getElementById("scanner-tbody");
   const rows = [];
@@ -173,13 +234,13 @@ function renderScannerTree(tools) {
     const isScanning = Boolean(node.scanning);
     const indentClass = depth === 1 ? "indent-1" : depth >= 2 ? "indent-2" : "";
     const rowClass = depth === 0 ? "tree-row-tool" : depth === 1 ? "tree-row-subdir" : "tree-row-file";
-    const defaultStrat = node.is_sqlite && node.sqlite_health && node.sqlite_health.reclaimable_bytes > 0
-      ? "sqlite_vacuum" : "ntfs_compress";
+    const defaultStrat = defaultStrategyFor(node);
     const savedSel = state.selected.get(node.path);
     const currentStrat = savedSel ? savedSel.strategy : defaultStrat;
 
     const badges = [];
     if (!node.exists) badges.push(`<span class="badge badge-neutral">未检测到</span>`);
+    if (node.cleanup_tier === "safe" && node.exists) badges.push(`<span class="badge badge-blue">安全可隔离</span>`);
     if (node.ntfs_compressed) badges.push(`<span class="badge badge-green">NTFS 已压缩</span>`);
     if (node.is_sqlite && node.sqlite_health) {
       const h = node.sqlite_health;
@@ -190,11 +251,19 @@ function renderScannerTree(tools) {
         badges.push(`<span class="badge badge-amber">SQLite 空闲页 ${fmtBytes(h.reclaimable_bytes)} (${pct}%)</span>`);
       }
     }
+    if (Array.isArray(node.bloat_warnings) && node.bloat_warnings.length > 0) {
+      node.bloat_warnings.forEach((w) => {
+        badges.push(`<span class="badge badge-red" title="${esc(w)}">⚠ ${esc(w)}</span>`);
+      });
+    }
     if (node.notes) badges.push(`<span class="muted" style="font-size:11px;">${esc(node.notes)}</span>`);
 
+    const isDirNode = node.node_type === "tool" || node.node_type === "subdir";
     const strategySelect = node.exists ? `
       <select class="select strategy-sel" data-path="${esc(node.path)}">
         <option value="ntfs_compress" ${currentStrat === "ntfs_compress" ? "selected" : ""}>NTFS 透明压缩 (可逆)</option>
+        <option value="safe_quarantine" ${currentStrat === "safe_quarantine" ? "selected" : ""}>安全移入隔离区 (可还原)</option>
+        ${isDirNode ? `<option value="relocate_junction" ${currentStrat === "relocate_junction" ? "selected" : ""}>跨盘迁移 + Junction (可还原)</option>` : ""}
         ${node.is_sqlite ? `<option value="sqlite_vacuum" ${currentStrat === "sqlite_vacuum" ? "selected" : ""}>SQLite 原地 VACUUM</option>` : ""}
         ${node.ntfs_compressed ? `<option value="ntfs_decompress" ${currentStrat === "ntfs_decompress" ? "selected" : ""}>NTFS 解压还原</option>` : ""}
       </select>` : `<span class="muted">--</span>`;
@@ -221,7 +290,7 @@ function renderScannerTree(tools) {
     rows.push(`
       <tr class="${rowClass}" data-node-id="${esc(node.id)}">
         <td>
-          ${node.exists ? `<input type="checkbox" class="row-chk" data-path="${esc(node.path)}" data-tool="${esc(node.tool_id)}" data-name="${esc(node.name)}" ${savedSel ? "checked" : ""} />` : ""}
+          ${node.exists ? `<input type="checkbox" class="row-chk" data-path="${esc(node.path)}" data-tool="${esc(node.tool_id)}" data-name="${esc(node.name)}" data-bytes="${node.disk_bytes || 0}" data-clear-children="${node.clear_children_only ? "true" : "false"}" ${savedSel ? "checked" : ""} />` : ""}
         </td>
         <td class="${indentClass}">
           <div class="tree-cell">
@@ -238,7 +307,7 @@ function renderScannerTree(tools) {
         </td>
         <td class="size-cell">${logicalText}</td>
         <td class="size-cell">${diskText}</td>
-        <td>${badges.join(" ")}</td>
+        <td><div class="badge-stack">${badges.join(" ")}</div></td>
         <td>${strategySelect}</td>
       </tr>
     `);
@@ -274,6 +343,8 @@ function renderScannerTree(tools) {
           tool_id: chk.dataset.tool,
           name: chk.dataset.name,
           strategy: sel ? sel.value : "ntfs_compress",
+          clear_children_only: chk.dataset.clearChildren === "true",
+          estimated_bytes: Number(chk.dataset.bytes || 0),
         });
       } else {
         state.selected.delete(p);
@@ -292,22 +363,74 @@ function renderScannerTree(tools) {
   });
 }
 
+function selectAllSafeItems() {
+  if (!state.scanReport || !Array.isArray(state.scanReport.tools)) return;
+  let picked = 0;
+  function walk(node, parentTier) {
+    if (node.node_type === "subdir" && node.exists && node.cleanup_tier === "safe" && node.disk_bytes > 0 && parentTier !== "safe") {
+      state.selected.set(node.path, {
+        path: node.path,
+        tool_id: node.tool_id,
+        name: node.name,
+        strategy: "safe_quarantine",
+        clear_children_only: Boolean(node.clear_children_only),
+        estimated_bytes: Number(node.disk_bytes || 0),
+      });
+      picked += 1;
+    }
+    if (Array.isArray(node.children)) {
+      node.children.forEach((c) => walk(c, node.cleanup_tier));
+    }
+  }
+  state.scanReport.tools.forEach((t) => {
+    if (t.exists) state.expandedNodes.add(t.id);
+    walk(t, "");
+  });
+  updateSelectionUI();
+  renderScannerTree(state.scanReport.tools);
+  showToast(picked > 0 ? `已自动勾选 ${picked} 项第一波安全隔离目录` : "当前未发现非空的安全可隔离目录");
+}
+
 function updateSelectionUI() {
   const n = state.selected.size;
   document.getElementById("selected-summary").textContent = `已勾选 ${n} 项`;
   document.getElementById("btn-preflight").disabled = n === 0;
 }
 
+function buildPayloadTargets() {
+  const baseDir = (document.getElementById("input-dest-base")?.value || "").trim().replace(/[\\/]+$/, "");
+  const sep = baseDir.includes("/") && !baseDir.includes("\\") ? "/" : "\\";
+  const quarantineDir = baseDir ? `${baseDir}${sep}quarantine` : "";
+
+  const targets = Array.from(state.selected.values()).map((t) => {
+    const copy = {
+      path: t.path,
+      tool_id: t.tool_id,
+      strategy: t.strategy,
+      clear_children_only: Boolean(t.clear_children_only),
+      estimated_bytes: typeof t.estimated_bytes === "number" ? t.estimated_bytes : undefined,
+    };
+    if (t.strategy === "safe_quarantine" && quarantineDir) {
+      copy.destination = quarantineDir;
+    } else if (t.strategy === "relocate_junction" && baseDir) {
+      const safeName = `${t.tool_id}_${t.name}`.replace(/[^a-zA-Z0-9._-]/g, "_");
+      copy.destination = `${baseDir}${sep}relocated${sep}${safeName}`;
+    }
+    return copy;
+  });
+  return { targets, quarantine_dir: quarantineDir || undefined };
+}
+
 async function openPreflight() {
-  const targets = Array.from(state.selected.values());
-  if (!targets.length) return;
+  const payload = buildPayloadTargets();
+  if (!payload.targets.length) return;
   try {
     const report = await api("/api/preflight", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ targets }),
+      body: JSON.stringify(payload),
     });
-    state.lastPreflight = { report, targets };
+    state.lastPreflight = { report, payload };
     renderPreflightModal(report);
     document.getElementById("preflight-modal").classList.remove("hidden");
   } catch (err) {
@@ -320,6 +443,13 @@ function renderPreflightModal(report) {
   const statusBanner = report.can_execute
     ? `<div class="badge badge-green">全部硬性条件已通过，允许执行</div>`
     : `<div class="badge badge-red">存在 ${report.blocker_count} 项阻断条件，禁止直接执行</div>`;
+
+  const targetsSummary = (report.targets || []).map((t) => `
+    <div class="muted" style="font-size:12px;">
+      • [${esc(t.tool_id)}] <code>${esc(t.path)}</code> → <strong>${esc(STRATEGY_LABELS[t.strategy] || t.strategy)}</strong>
+      ${t.destination ? ` (目标: <code>${esc(t.destination)}</code>)` : ""}
+    </div>
+  `).join("");
 
   const checksHtml = report.checks.map((c) => `
     <div class="check-row ${esc(c.severity)}">
@@ -336,7 +466,7 @@ function renderPreflightModal(report) {
   const effectsHtml = report.side_effects.map((s) => `
     <div class="side-effect-box">
       <div style="display:flex;justify-content:space-between;align-items:center;">
-        <strong>策略说明: ${esc(s.strategy)}</strong>
+        <strong>策略说明: ${esc(STRATEGY_LABELS[s.strategy] || s.strategy)}</strong>
         <span class="badge ${s.reversible ? "badge-green" : "badge-amber"}">${esc(s.reversibility_label)}</span>
       </div>
       <div style="font-size:12px;margin-top:4px;">${esc(s.summary)}</div>
@@ -344,7 +474,7 @@ function renderPreflightModal(report) {
     </div>
   `).join("");
 
-  box.innerHTML = `${statusBanner}<div>${checksHtml}</div><div>${effectsHtml}</div>`;
+  box.innerHTML = `${statusBanner}<div style="margin:10px 0;">${targetsSummary}</div><div>${checksHtml}</div><div>${effectsHtml}</div>`;
   document.getElementById("btn-run-exec").disabled = !report.can_execute;
 }
 
@@ -354,11 +484,12 @@ async function runOptimization(dryRun) {
     const diff = await api("/api/optimize", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ targets: state.lastPreflight.targets, dry_run: dryRun }),
+      body: JSON.stringify({ ...state.lastPreflight.payload, dry_run: dryRun }),
     });
     document.getElementById("preflight-modal").classList.add("hidden");
     renderDiffBanner(diff);
-    showToast(dryRun ? "Dry-Run 演练完成" : `优化完成，共节省 ${fmtBytes(diff.total_saved_disk_bytes)}`);
+    showToast(dryRun ? "Dry-Run 演练完成" : `优化完成，共释放 ${fmtBytes(diff.total_saved_disk_bytes)}`);
+    await loadDrives();
     await loadScan(true);
   } catch (err) {
     showToast(`执行失败: ${err.message}`);
@@ -370,8 +501,8 @@ function renderDiffBanner(diff) {
   el.classList.remove("hidden");
   el.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-      <strong>${diff.dry_run ? "🧪 演练报告" : "✅ 原地优化完成"} (${esc(diff.operation_id)})</strong>
-      <span>处理前占用: <strong>${fmtBytes(diff.total_before_disk_bytes)}</strong> → 处理后占用: <strong>${fmtBytes(diff.total_after_disk_bytes)}</strong> · 节省 <strong class="accent-green">${fmtBytes(diff.total_saved_disk_bytes)} (${diff.total_saved_percent}%)</strong> · 耗时 ${diff.total_duration_seconds}s</span>
+      <strong>${diff.dry_run ? "🧪 演练报告" : "✅ 空间优化完成"} (${esc(diff.operation_id)})</strong>
+      <span>处理前占用: <strong>${fmtBytes(diff.total_before_disk_bytes)}</strong> → 处理后占用: <strong>${fmtBytes(diff.total_after_disk_bytes)}</strong> · 释放 <strong class="accent-green">${fmtBytes(diff.total_saved_disk_bytes)} (${diff.total_saved_percent}%)</strong> · 耗时 ${diff.total_duration_seconds}s</span>
     </div>
   `;
 }
@@ -384,8 +515,9 @@ async function loadHistory() {
       container.innerHTML = `<div class="card empty-cell">暂无优化对比记录</div>`;
       return;
     }
+    const undoable = new Set(["ntfs_compress", "safe_quarantine", "relocate_junction"]);
     container.innerHTML = data.items.map((op) => {
-      const canUndo = !op.dry_run && op.items.some((i) => i.strategy === "ntfs_compress" && i.status === "success" && !i.undone);
+      const canUndo = !op.dry_run && op.items.some((i) => undoable.has(i.strategy) && i.status === "success" && !i.undone);
       return `
         <div class="card history-card">
           <div class="history-head">
@@ -395,22 +527,22 @@ async function loadHistory() {
               ${op.dry_run ? `<span class="badge badge-neutral" style="margin-left:6px;">Dry-Run</span>` : ""}
             </div>
             <div style="display:flex;align-items:center;gap:12px;">
-              <span>节省 <strong class="accent-green">${fmtBytes(op.total_saved_disk_bytes)} (${op.total_saved_percent}%)</strong> · ${op.total_duration_seconds}s</span>
-              ${canUndo ? `<button class="btn btn-secondary btn-undo" data-op="${esc(op.operation_id)}">一键撤销（解压）</button>` : ""}
+              <span>释放 <strong class="accent-green">${fmtBytes(op.total_saved_disk_bytes)} (${op.total_saved_percent}%)</strong> · ${op.total_duration_seconds}s</span>
+              ${canUndo ? `<button class="btn btn-secondary btn-undo" data-op="${esc(op.operation_id)}">一键撤销（还原）</button>` : ""}
             </div>
           </div>
           <div class="table-wrap">
             <table class="tree-table">
-              <thead><tr><th>目标路径</th><th>策略</th><th>处理前占用</th><th>处理后占用</th><th>节省</th><th>状态</th></tr></thead>
+              <thead><tr><th>目标路径</th><th>策略</th><th>处理前占用</th><th>处理后占用</th><th>释放</th><th>状态 / 说明</th></tr></thead>
               <tbody>
                 ${op.items.map((it) => `
                   <tr>
-                    <td class="node-path">${esc(it.path)}</td>
-                    <td>${esc(it.strategy)}</td>
+                    <td class="node-path">${esc(it.path)}${it.quarantine_path ? `<div class="muted">隔离于: ${esc(it.quarantine_path)}</div>` : ""}${it.relocate_target ? `<div class="muted">迁至: ${esc(it.relocate_target)}</div>` : ""}</td>
+                    <td>${esc(STRATEGY_LABELS[it.strategy] || it.strategy)}</td>
                     <td>${fmtBytes(it.before_disk_bytes)}</td>
                     <td>${fmtBytes(it.after_disk_bytes)}</td>
                     <td>${fmtBytes(it.saved_disk_bytes)} (${it.saved_percent}%)</td>
-                    <td>${esc(it.status)}${it.undone ? " (已撤销)" : ""}</td>
+                    <td>${esc(it.status)}${it.undone ? " (已撤销)" : ""}${it.message ? `<div class="muted" style="font-size:11px;">${esc(it.message)}</div>` : ""}</td>
                   </tr>
                 `).join("")}
               </tbody>
@@ -428,8 +560,9 @@ async function loadHistory() {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ operation_id: btn.dataset.op }),
           });
-          showToast("已执行 NTFS 解压还原");
+          showToast("已执行一键撤销还原");
           loadHistory();
+          loadDrives();
           loadScan(true);
         } catch (err) {
           showToast(`撤销失败: ${err.message}`);
@@ -452,7 +585,7 @@ async function loadArchiveStats() {
 
 async function triggerSync() {
   const note = document.getElementById("sync-status");
-  note.textContent = "正在增量同步四大工具历史对话到归档库...";
+  note.textContent = "正在增量同步六大工具历史对话到归档库...";
   try {
     const res = await api("/api/archive/sync", {
       method: "POST",
@@ -563,11 +696,12 @@ async function openSession(sessionId) {
   }
 }
 
-document.getElementById("btn-rescan").addEventListener("click", () => loadScan(true));
+document.getElementById("btn-rescan").addEventListener("click", () => { loadDrives(); loadScan(true); });
 document.getElementById("chk-include-optional").addEventListener("change", () => {
   state.treeInitialized = false;
   loadScan(false);
 });
+document.getElementById("btn-select-safe").addEventListener("click", selectAllSafeItems);
 document.getElementById("btn-expand-all").addEventListener("click", () => {
   if (!state.scanReport) return;
   collectExpandableIds(state.scanReport.tools).forEach((id) => state.expandedNodes.add(id));
@@ -599,5 +733,6 @@ document.getElementById("btn-export-md").addEventListener("click", () => {
   window.open(`/api/archive/export?id=${encodeURIComponent(state.activeSessionId)}`, "_blank");
 });
 
+loadDrives();
 loadScan();
 loadArchiveStats();

@@ -42,10 +42,12 @@ def _build_config(args: argparse.Namespace) -> AgentVaultConfig:
         if "=" in pair:
             k, v = pair.split("=", 1)
             overrides[k.strip().lower()] = Path(v.strip())
-    kwargs = {"tool_path_overrides": overrides}
+    kwargs: Dict[str, object] = {"tool_path_overrides": overrides}
     if getattr(args, "data_dir", None):
         kwargs["data_dir"] = Path(args.data_dir)
-    return AgentVaultConfig(**kwargs)
+    if getattr(args, "quarantine_dir", None):
+        kwargs["quarantine_dir"] = Path(args.quarantine_dir)
+    return AgentVaultConfig(**kwargs)  # type: ignore[arg-type]
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
@@ -60,7 +62,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
     print(
         f"总逻辑大小: {format_bytes(report.total_logical_bytes)} | "
         f"总磁盘占用: {format_bytes(report.total_disk_bytes)} | "
-        f"SQLite 可回收空闲页: {format_bytes(report.total_reclaimable_sqlite_bytes)}\n"
+        f"第一波可安全隔离: {format_bytes(report.total_safe_cleanup_bytes)} | "
+        f"SQLite 空闲页: {format_bytes(report.total_reclaimable_sqlite_bytes)} | "
+        f"异常告警: {report.bloat_alert_count} 项\n"
     )
     for t in report.tools:
         status = "已检测" if t.exists else "未找到"
@@ -72,21 +76,40 @@ def cmd_scan(args: argparse.Namespace) -> int:
         for sub in t.children:
             if not sub.exists:
                 continue
-            extra = ""
+            tags: List[str] = []
+            if sub.cleanup_tier == "safe":
+                tags.append("安全可隔离")
             if sub.sqlite_health and sub.sqlite_health.error is None:
                 h = sub.sqlite_health
-                extra = f" [SQLite 空闲页可回收 {format_bytes(h.reclaimable_bytes)} ({h.reclaimable_ratio*100:.1f}%)]"
+                tags.append(f"SQLite 空闲页 {format_bytes(h.reclaimable_bytes)} ({h.reclaimable_ratio*100:.1f}%)")
+                if h.diagnosis_summary:
+                    tags.append(h.diagnosis_summary)
+            if sub.bloat_warnings:
+                tags.extend(sub.bloat_warnings)
+            extra = f" [{' | '.join(tags)}]" if tags else ""
             print(
                 f"    ├─ {sub.name} ({sub.node_type}): 逻辑 {format_bytes(sub.logical_bytes)} / "
                 f"占用 {format_bytes(sub.disk_bytes)}{extra}"
             )
+            for child in sub.children:
+                if child.is_sqlite and child.sqlite_health and child.sqlite_health.diagnosis_summary:
+                    print(
+                        f"    │   └─ {child.name} ({format_bytes(child.disk_bytes)}): "
+                        f"{child.sqlite_health.diagnosis_summary}"
+                    )
     return 0
 
 
 def cmd_optimize(args: argparse.Namespace) -> int:
     cfg = _build_config(args)
     opt = InPlaceOptimizer(cfg)
-    target = OptimizationTarget(path=args.path, tool_id=args.tool, strategy=args.strategy)
+    target = OptimizationTarget(
+        path=args.path,
+        tool_id=args.tool,
+        strategy=args.strategy,
+        destination=getattr(args, "destination", None),
+        clear_children_only=bool(getattr(args, "clear_children_only", False)),
+    )
     pre = opt.preflight([target])
     if args.preflight_only:
         print(json.dumps(pre.to_dict(), ensure_ascii=False, indent=2))
@@ -172,33 +195,36 @@ def build_parser() -> argparse.ArgumentParser:
         description="AgentVault — AI Agent 本地存储优化与可检索归档工具",
     )
     parser.add_argument("--data-dir", help="自定义 AgentVault 数据目录（存 archive.db 与 operations.db）")
+    parser.add_argument("--quarantine-dir", help="自定义安全隔离区目录（推荐设为剩余空间充裕的其他盘，如 E:\\ai-quarantine）")
     parser.add_argument(
         "--override",
         action="append",
-        help="覆盖工具数据路径，如 --override cursor=D:\\mock\\Cursor\\User",
+        help="覆盖工具数据路径，如 --override cursor=D:\\mock\\Cursor",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_scan = sub.add_parser("scan", help="盘点各 AI Agent 工具的本地存储占用与 SQLite 健康度")
-    p_scan.add_argument("--tools", nargs="*", help="仅扫描指定工具 ID（如 cursor codex）")
+    p_scan = sub.add_parser("scan", help="盘点各 AI Agent 工具的本地存储占用、异常膨胀与 SQLite 热点")
+    p_scan.add_argument("--tools", nargs="*", help="仅扫描指定工具 ID（如 cursor codex antigravity opencode workbuddy claude_code）")
     p_scan.add_argument("--include-optional", action="store_true", help="包含预留扩展工具（Windsurf / Cline）")
     p_scan.add_argument("--json", action="store_true", help="以 JSON 格式输出盘点报告")
     p_scan.set_defaults(func=cmd_scan)
 
-    p_opt = sub.add_parser("optimize", help="执行前置风控预检或原地空间优化")
-    p_opt.add_argument("--tool", required=True, help="所属工具 ID（cursor / codex / claude_code / opencode）")
+    p_opt = sub.add_parser("optimize", help="执行前置风控预检或空间优化（压缩 / VACUUM / 隔离清理 / 跨盘联接）")
+    p_opt.add_argument("--tool", required=True, help="所属工具 ID（codex / cursor / antigravity / opencode / workbuddy / claude_code）")
     p_opt.add_argument("--path", required=True, help="目标文件或目录路径")
     p_opt.add_argument(
         "--strategy",
         required=True,
-        choices=["ntfs_compress", "ntfs_decompress", "sqlite_vacuum"],
+        choices=["ntfs_compress", "ntfs_decompress", "sqlite_vacuum", "safe_quarantine", "relocate_junction"],
         help="优化策略",
     )
+    p_opt.add_argument("--destination", help="目标路径（relocate_junction 必填；safe_quarantine 可选自定义隔离根目录）")
+    p_opt.add_argument("--clear-children-only", action="store_true", help="safe_quarantine 时仅移走目录内子项，保留空父目录")
     p_opt.add_argument("--preflight-only", action="store_true", help="仅运行前置风控预检，不执行")
     p_opt.add_argument("--dry-run", action="store_true", help="演练模式，不修改磁盘文件")
     p_opt.set_defaults(func=cmd_optimize)
 
-    p_undo = sub.add_parser("undo", help="一键撤销历史 NTFS 压缩操作（解压还原）")
+    p_undo = sub.add_parser("undo", help="一键撤销历史可逆操作（NTFS 解压 / 隔离区还原 / 跨盘联接回迁）")
     p_undo.add_argument("operation_id", help="要撤销的操作 ID")
     p_undo.add_argument("--dry-run", action="store_true", help="演练模式")
     p_undo.set_defaults(func=cmd_undo)

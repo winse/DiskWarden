@@ -1,4 +1,4 @@
-"""测试夹具：构建逼真的 Cursor / Codex / Claude Code / OpenCode 模拟数据目录."""
+"""测试夹具：构建逼真的六大 AI 工具模拟数据目录."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from agentvault.config import AgentVaultConfig
 
 
 def create_mock_workspace(base_dir: Path) -> AgentVaultConfig:
-    """在临时目录中构造四大 AI 工具的真实格式数据与带空闲页的 SQLite 库."""
+    """在临时目录中构造六大 AI 工具（Codex / Cursor / Antigravity / OpenCode / WorkBuddy / Claude Code）模拟数据."""
     cursor_root = base_dir / "Cursor" / "User"
     (cursor_root / "globalStorage").mkdir(parents=True, exist_ok=True)
     (cursor_root / "workspaceStorage" / "ws_001").mkdir(parents=True, exist_ok=True)
@@ -46,8 +46,10 @@ def create_mock_workspace(base_dir: Path) -> AgentVaultConfig:
 
     codex_root = base_dir / ".codex"
     (codex_root / "workspaces" / "proj_a").mkdir(parents=True, exist_ok=True)
+    (codex_root / "visualizations" / "2026" / "12").mkdir(parents=True, exist_ok=True)
     (codex_root / "sessions" / "2026" / "12").mkdir(parents=True, exist_ok=True)
     (codex_root / "workspaces" / "proj_a" / "snapshot.txt").write_text("codex workspace data\n" * 500, encoding="utf-8")
+    (codex_root / "visualizations" / "2026" / "12" / "chart.tmp").write_text("vis cache\n" * 300, encoding="utf-8")
 
     codex_jsonl = codex_root / "sessions" / "2026" / "12" / "rollout-001.jsonl"
     lines = [
@@ -57,6 +59,57 @@ def create_mock_workspace(base_dir: Path) -> AgentVaultConfig:
         json.dumps({"type": "response_item", "timestamp": "2026-12-05T10:01:30Z", "payload": {"type": "function_call_output", "output": "EXIT_CODE=0 compressed 142 files"}}),
     ]
     codex_jsonl.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    antigravity_root = base_dir / ".gemini" / "antigravity"
+    ag_logs = antigravity_root / "brain" / "conv-ag-001" / ".system_generated" / "logs"
+    ag_logs.mkdir(parents=True, exist_ok=True)
+    (antigravity_root / "conversations").mkdir(parents=True, exist_ok=True)
+    (antigravity_root / "cache").mkdir(parents=True, exist_ok=True)
+    (antigravity_root / "cache" / "tmp_cache.bin").write_bytes(b"A" * 2048)
+    ag_tx = ag_logs / "transcript.jsonl"
+    ag_tx.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "step_index": 0,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-19T08:00:00Z",
+                        "content": "<USER_REQUEST>\n如何优化 Antigravity brain 目录占用？\n</USER_REQUEST>",
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-19T08:00:15Z",
+                        "response": "可以定期清理超期 logs/media 截图与 scratch 编译产物，并对 conversations 开启 NTFS 压缩。",
+                    },
+                    ensure_ascii=False,
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    workbuddy_root = base_dir / ".workbuddy"
+    (workbuddy_root / "logs").mkdir(parents=True, exist_ok=True)
+    (workbuddy_root / "app" / "session").mkdir(parents=True, exist_ok=True)
+    (workbuddy_root / "logs" / "app.log").write_text("workbuddy log\n" * 200, encoding="utf-8")
+    (workbuddy_root / "app" / "session" / "wb_001.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"role": "user", "content": "整理本周 WorkBuddy 会议纪要", "timestamp": "2026-12-18T09:00:00Z"}, ensure_ascii=False),
+                json.dumps({"role": "assistant", "content": "已完成纪要整理并同步归档。", "timestamp": "2026-12-18T09:00:10Z"}, ensure_ascii=False),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
     claude_root = base_dir / ".claude"
     (claude_root / "projects" / "agentvault").mkdir(parents=True, exist_ok=True)
@@ -90,11 +143,14 @@ def create_mock_workspace(base_dir: Path) -> AgentVaultConfig:
     overrides: Dict[str, Path] = {
         "cursor": cursor_root,
         "codex": codex_root,
+        "antigravity": antigravity_root,
+        "workbuddy": workbuddy_root,
         "claude_code": claude_root,
         "opencode": opencode_root,
     }
     return AgentVaultConfig(
         data_dir=base_dir / "vault_data",
+        quarantine_dir=base_dir / "vault_quarantine",
         tool_path_overrides=overrides,
         large_file_threshold_bytes=1024,
     )

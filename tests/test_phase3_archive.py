@@ -19,19 +19,19 @@ class TestPhase3Archive(unittest.TestCase):
             search = ArchiveSearchEngine(store)
 
             s1 = sync.sync()
-            self.assertEqual(s1.sources_checked, 4)
-            self.assertEqual(s1.sources_parsed, 4)
-            self.assertEqual(s1.sessions_upserted, 4)
+            self.assertEqual(s1.sources_checked, 6)
+            self.assertEqual(s1.sources_parsed, 6)
+            self.assertEqual(s1.sessions_upserted, 6)
             self.assertEqual(s1.errors, [])
 
             s2 = sync.sync()
-            self.assertEqual(s2.sources_checked, 4)
-            self.assertEqual(s2.sources_skipped_unchanged, 4)
+            self.assertEqual(s2.sources_checked, 6)
+            self.assertEqual(s2.sources_skipped_unchanged, 6)
             self.assertEqual(s2.sources_parsed, 0)
 
             stats = store.get_stats()
-            self.assertEqual(stats["session_count"], 4)
-            self.assertGreaterEqual(stats["message_count"], 8)
+            self.assertEqual(stats["session_count"], 6)
+            self.assertGreaterEqual(stats["message_count"], 12)
 
             browsed = search.browse_sessions(tool_id="cursor")
             self.assertEqual(browsed["total"], 1)

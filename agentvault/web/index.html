@@ -11,8 +11,8 @@
     <div class="brand">
       <div class="brand-logo">AV</div>
       <div>
-        <h1>AgentVault</h1>
-        <p class="subtitle">不清理 · 不迁移 · 前置风控 · 高压缩可检索归档</p>
+        <h1>AgentVault <span class="badge badge-blue" style="vertical-align:middle;">v2</span></h1>
+        <p class="subtitle">六大工具多根盘点 · SQLite 热点剖析 · 可逆隔离清理与跨盘联接 · 高压缩全文归档</p>
       </div>
     </div>
     <div class="topbar-actions">
@@ -35,9 +35,9 @@
         <span id="kpi-saved-ntfs" class="kpi-sub">含当前 NTFS 压缩收益</span>
       </div>
       <div class="kpi-card">
-        <span class="kpi-label">SQLite 可回收空闲页</span>
-        <strong id="kpi-reclaimable" class="kpi-value accent-amber">--</strong>
-        <span class="kpi-sub">只读 PRAGMA 诊断，VACUUM 无损回收</span>
+        <span class="kpi-label">第一波可安全隔离 / 告警</span>
+        <strong id="kpi-safe-cleanup" class="kpi-value accent-amber">--</strong>
+        <span id="kpi-reclaimable-sub" class="kpi-sub">SQLite 空闲页 -- · 异常告警 --</span>
       </div>
       <div class="kpi-card">
         <span class="kpi-label">归档库规模与压缩比</span>
@@ -47,7 +47,7 @@
     </section>
 
     <nav class="tabs">
-      <button class="tab active" data-tab="scanner">资产盘点与原地优化</button>
+      <button class="tab active" data-tab="scanner">资产盘点与空间优化</button>
       <button class="tab" data-tab="history">优化对比与撤销历史</button>
       <button class="tab" data-tab="archive">归档浏览与跨工具检索</button>
     </nav>
@@ -62,10 +62,19 @@
           </label>
         </div>
         <div class="toolbar-right">
+          <button id="btn-select-safe" class="btn btn-secondary" title="自动勾选全部标记为“安全可隔离”的第一波缓存/快照/安装包">一键勾选安全隔离项</button>
           <button id="btn-expand-all" class="btn btn-ghost">全部展开</button>
           <button id="btn-collapse-all" class="btn btn-ghost">全部折叠</button>
           <button id="btn-clear-sel" class="btn btn-ghost">清空勾选</button>
           <button id="btn-preflight" class="btn btn-primary" disabled>前置风控预检</button>
+        </div>
+      </div>
+
+      <div class="card dest-bar">
+        <div class="dest-bar-row">
+          <span class="muted" style="font-size:12px;white-space:nowrap;">隔离区 / 跨盘迁移目标基目录：</span>
+          <input id="input-dest-base" type="text" class="input grow" placeholder="例如 E:\AgentVault-Storage（留空则隔离至默认目录，跨盘迁移需指定）" />
+          <div id="drive-chips" class="drive-chips"></div>
         </div>
       </div>
 
@@ -80,8 +89,8 @@
                 <th>工具 / 目录 / 大文件</th>
                 <th style="width: 110px;">逻辑大小</th>
                 <th style="width: 110px;">磁盘占用</th>
-                <th>状态与 SQLite 健康度</th>
-                <th style="width: 190px;">优化策略</th>
+                <th>状态、异常膨胀告警与 SQLite 热点</th>
+                <th style="width: 215px;">优化策略</th>
               </tr>
             </thead>
             <tbody id="scanner-tbody">
@@ -95,7 +104,7 @@
     <section id="tab-history" class="tab-panel">
       <div class="toolbar">
         <div class="toolbar-left">
-          <span class="muted">持久化记录每次优化前后的双口径体积，NTFS 压缩任务支持一键解压还原。</span>
+          <span class="muted">持久化记录每次优化前后双口径体积，NTFS 压缩、安全隔离与跨盘联接均支持一键撤销还原。</span>
         </div>
         <div class="toolbar-right">
           <button id="btn-refresh-history" class="btn btn-secondary">刷新历史</button>
@@ -112,10 +121,12 @@
           <input id="search-input" type="text" class="input grow" placeholder="输入关键词或正则表达式跨工具全文检索（支持中英文）..." />
           <select id="filter-tool" class="select">
             <option value="">全部工具</option>
-            <option value="cursor">Cursor</option>
             <option value="codex">Codex</option>
-            <option value="claude_code">Claude Code</option>
+            <option value="cursor">Cursor</option>
+            <option value="antigravity">Antigravity</option>
             <option value="opencode">OpenCode</option>
+            <option value="workbuddy">WorkBuddy</option>
+            <option value="claude_code">Claude Code</option>
           </select>
           <select id="filter-role" class="select">
             <option value="">全部角色</option>
@@ -176,7 +187,7 @@
       <div class="modal-footer">
         <button id="btn-cancel-modal" class="btn btn-ghost">取消</button>
         <button id="btn-run-dry" class="btn btn-secondary">Dry-Run 演练</button>
-        <button id="btn-run-exec" class="btn btn-danger" disabled>确认并原地执行</button>
+        <button id="btn-run-exec" class="btn btn-danger" disabled>确认执行</button>
       </div>
     </div>
   </div>

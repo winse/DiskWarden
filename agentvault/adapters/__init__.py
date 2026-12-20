@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional
 
-from .base import BaseToolAdapter
+from .antigravity import AntigravityAdapter
+from .base import BaseToolAdapter, ExtraRootSpec, SubdirSpec
 from .claude_code import ClaudeCodeAdapter
 from .codex import CodexAdapter
 from .cursor import CursorAdapter
 from .extensible import ClineAdapter, WindsurfAdapter
 from .opencode import OpenCodeAdapter
+from .workbuddy import WorkBuddyAdapter
 
 _REGISTRY: Dict[str, BaseToolAdapter] = {}
 
@@ -28,11 +30,13 @@ def list_adapters(include_optional: bool = False) -> List[BaseToolAdapter]:
     return [a for a in _REGISTRY.values() if a.enabled_by_default]
 
 
-# 注册首批四大工具 + 预留扩展位
+# 注册六大默认工具 + 预留扩展位
 for _adapter in (
     CodexAdapter(),
     CursorAdapter(),
+    AntigravityAdapter(),
     OpenCodeAdapter(),
+    WorkBuddyAdapter(),
     ClaudeCodeAdapter(),
     WindsurfAdapter(),
     ClineAdapter(),
@@ -41,9 +45,13 @@ for _adapter in (
 
 __all__ = [
     "BaseToolAdapter",
+    "SubdirSpec",
+    "ExtraRootSpec",
     "CodexAdapter",
     "CursorAdapter",
+    "AntigravityAdapter",
     "OpenCodeAdapter",
+    "WorkBuddyAdapter",
     "ClaudeCodeAdapter",
     "WindsurfAdapter",
     "ClineAdapter",

@@ -18,10 +18,11 @@ class TestPhase1Scanner(unittest.TestCase):
             scanner = AssetScanner(cfg)
             report = scanner.scan_all()
 
-            self.assertEqual(len(report.tools), 4)
+            self.assertEqual(len(report.tools), 6)
             self.assertTrue(all(t.exists for t in report.tools))
             self.assertGreater(report.total_logical_bytes, 0)
             self.assertGreater(report.total_reclaimable_sqlite_bytes, 0)
+            self.assertGreater(report.total_safe_cleanup_bytes, 0)
 
             cursor_node = next(t for t in report.tools if t.tool_id == "cursor")
             gs = next(c for c in cursor_node.children if c.name == "globalStorage")

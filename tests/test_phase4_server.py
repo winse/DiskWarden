@@ -33,7 +33,11 @@ class TestPhase4Server(unittest.TestCase):
 
                 with urllib.request.urlopen(f"{base}/api/scan") as resp:
                     scan_data = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(len(scan_data["tools"]), 4)
+                    self.assertEqual(len(scan_data["tools"]), 6)
+
+                with urllib.request.urlopen(f"{base}/api/drives") as resp:
+                    drives_data = json.loads(resp.read().decode("utf-8"))
+                    self.assertGreaterEqual(len(drives_data["drives"]), 1)
 
                 req = urllib.request.Request(
                     f"{base}/api/archive/sync",
@@ -43,7 +47,7 @@ class TestPhase4Server(unittest.TestCase):
                 )
                 with urllib.request.urlopen(req) as resp:
                     sync_data = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(sync_data["sessions_upserted"], 4)
+                    self.assertEqual(sync_data["sessions_upserted"], 6)
 
                 with urllib.request.urlopen(f"{base}/api/archive/search?q=trigram") as resp:
                     search_data = json.loads(resp.read().decode("utf-8"))
@@ -69,7 +73,7 @@ class TestPhase4Server(unittest.TestCase):
             try:
                 with urllib.request.urlopen(f"{base}/api/scan?progressive=true") as resp:
                     first = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(len(first["tools"]), 4)
+                    self.assertEqual(len(first["tools"]), 6)
 
                 final = first
                 for _ in range(30):

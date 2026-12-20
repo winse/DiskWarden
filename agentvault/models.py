@@ -19,6 +19,9 @@ class SqliteHealth:
     reclaimable_bytes: int = 0
     reclaimable_ratio: float = 0.0
     wal_bytes: int = 0
+    auto_vacuum: int = 0
+    table_breakdown: List[Dict[str, Any]] = field(default_factory=list)
+    diagnosis_summary: str = ""
     error: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
@@ -27,7 +30,7 @@ class SqliteHealth:
 
 @dataclass
 class AssetNode:
-    """盘点树节点（工具 / 核心子目录 / 大文件）."""
+    """盘点树节点（工具 / 核心子目录 / 扩展目录 / 大文件）."""
 
     id: str
     tool_id: str
@@ -44,6 +47,9 @@ class AssetNode:
     recommended_strategies: List[str] = field(default_factory=list)
     children: List["AssetNode"] = field(default_factory=list)
     notes: str = ""
+    cleanup_tier: str = ""  # "" | "safe" | "review"
+    clear_children_only: bool = False
+    bloat_warnings: List[str] = field(default_factory=list)
 
     @property
     def compression_ratio(self) -> float:
@@ -73,6 +79,8 @@ class ScanReport:
     total_disk_bytes: int
     total_reclaimable_sqlite_bytes: int
     tools: List[AssetNode] = field(default_factory=list)
+    total_safe_cleanup_bytes: int = 0
+    bloat_alert_count: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -82,6 +90,8 @@ class ScanReport:
             "total_logical_bytes": self.total_logical_bytes,
             "total_disk_bytes": self.total_disk_bytes,
             "total_reclaimable_sqlite_bytes": self.total_reclaimable_sqlite_bytes,
+            "total_safe_cleanup_bytes": self.total_safe_cleanup_bytes,
+            "bloat_alert_count": self.bloat_alert_count,
             "tools": [t.to_dict() for t in self.tools],
         }
 
@@ -92,7 +102,10 @@ class OptimizationTarget:
 
     path: str
     tool_id: str
-    strategy: str  # "ntfs_compress" | "ntfs_decompress" | "sqlite_vacuum"
+    strategy: str  # "ntfs_compress" | "ntfs_decompress" | "sqlite_vacuum" | "safe_quarantine" | "restore_quarantine" | "relocate_junction" | "restore_junction"
+    destination: Optional[str] = None
+    clear_children_only: bool = False
+    estimated_bytes: Optional[int] = None
 
 
 @dataclass
@@ -168,6 +181,9 @@ class DiffItem:
     duration_seconds: float
     message: str = ""
     undone: bool = False
+    quarantine_path: Optional[str] = None
+    relocate_target: Optional[str] = None
+    clear_children_only: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

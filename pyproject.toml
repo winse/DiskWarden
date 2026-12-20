@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentvault"
-version = "0.1.0"
-description = "AI Agent 本地存储优化与可检索归档工具 (Cursor / Codex / Claude Code / OpenCode)"
+version = "0.2.0"
+description = "AI Agent 本地存储诊断、可逆优化与可检索归档工具 (Codex / Cursor / Antigravity / OpenCode / WorkBuddy / Claude Code)"
 readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "MIT"}
