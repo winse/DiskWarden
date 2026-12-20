@@ -1,8 +1,8 @@
 [package]
 name = "diskwarden"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2021"
-description = "DiskWarden v3.0 — AI 时代的纯 Rust 原生磁盘守护工具（五环治理 · 恢复成本四级自治 · 路径级风控 · 应用内守护 · 内置 MCP/Skill）"
+description = "DiskWarden v3.1 — AI 时代的纯 Rust 原生磁盘守护工具（五环治理 · 自动直清/手动处理/核心保护三级自治 · 路径级风控 · 应用内守护 · 内置 MCP/Skill）"
 license = "MIT"
 
 [dependencies]
@@ -35,6 +35,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [dev-dependencies]
 tempfile = "3"

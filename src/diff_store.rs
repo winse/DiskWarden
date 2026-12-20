@@ -106,6 +106,15 @@ impl DiffStore {
             .unwrap_or_default()
     }
 
+    pub fn count_reports(&self) -> usize {
+        let Ok(con) = self.connect() else {
+            return 0;
+        };
+        con.query_row("SELECT COUNT(*) FROM operations;", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as usize
+    }
+
     pub fn mark_undone(&self, operation_id: &str) -> bool {
         let Some(mut report) = self.get_report(operation_id) else {
             return false;

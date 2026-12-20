@@ -60,11 +60,12 @@ jobs:
           make_latest: ${{ startsWith(github.ref, 'refs/tags/') && 'true' || 'false' }}
           generate_release_notes: true
           body: |
-            ## DiskWarden（磁盘守望者）v3.0 Windows Native
+            ## DiskWarden（磁盘守望者）${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'Windows Native (Latest)' }}
 
-            - **单文件纯绿色便携程序 (`DiskWarden.exe`)**：原生暗色 `egui` 工作台 + 结构化 CLI + 应用内水位守护 + 标准 `stdio` MCP Server + Skill 导出器，零外部运行时、零注册表自启污染。
+            - **单文件纯绿色便携程序 (`DiskWarden.exe`)**：原生暗色 `egui` 工作台（内嵌原生 Windows 图标与版本信息）+ 结构化 CLI + 应用内水位守护 + 标准 `stdio` MCP Server + Skill 导出器，零外部运行时、零注册表自启污染。
             - **全景五环磁盘治理**：覆盖 AI 客户端状态与记忆、Agent 沙盒/Worktree/Playwright、`%TEMP%` 与工程构建/包缓存、本地大模型权重（Ollama / HuggingFace / 硬链接去重）及 Docker / WSL2 `.vhdx` 虚拟磁盘紧缩。
-            - **恢复成本四级自治（L0 / L1 / L2 / L3）+ 五维路径风控**：精准识别进程路径锁、Win32 Restart Manager 句柄锁、僵尸孤儿进程、Docker Bind-Mount、Git 脏工作树与跨脚本引用。
+            - **恢复成本三级自治（自动直清 L0 / 手动处理 / 核心保护 L3）+ 五维路径风控**：应用内守护仅自动清理零恢复成本 L0 项，手动项绝不自动动刀并配套「建议实施步骤 (`ActionPlaybook`)」与「同盘暂存备份 (48h 可撤销)」；精准识别进程路径锁、Win32 Restart Manager 句柄锁、僵尸孤儿进程、Docker Bind-Mount、Git 脏工作树与跨脚本引用。
+            - **全链路操作审计与独立暂存备份站**：GUI / CLI / 守护巡检 / MCP 全操作写入 `operations.db` 并记录完整受影响路径明细，支持详情弹窗检索、一键定位与 1 秒无损还原。
             - **AI-Native 双向协同**：内置 `diskwarden mcp` 工具与 `.diskwarden.toml` 沙盒租约协议，让 AI Agent 学会先查水位、申报 TTL 与安全回收。
           files: |
             dist/DiskWarden.exe

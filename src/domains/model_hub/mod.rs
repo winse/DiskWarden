@@ -188,7 +188,7 @@ fn scan_ollama_hub(
         out.push(node);
     }
 
-    // 2b. 无任何 manifest 引用的孤儿 blob -> L1
+    // 2b. 无任何 manifest 引用的孤儿 blob -> 手动处理（建议先同盘暂存作为备份）
     if !orphan_complete.is_empty() {
         let sum: u64 = orphan_complete.iter().map(|(_, s)| *s).sum();
         let cnt = orphan_complete.len();
@@ -206,8 +206,8 @@ fn scan_ollama_hub(
             ntfs_compressed: false,
             deep_latest_mtime: latest_mt,
             thermal: ThermalTier::Cold,
-            initial_tier: RestoreCostTier::L1,
-            effective_tier: RestoreCostTier::L1,
+            initial_tier: RestoreCostTier::L2,
+            effective_tier: RestoreCostTier::L2,
             recommended_action: GovernanceAction::SameVolumeTrash,
             available_actions: vec![
                 GovernanceAction::SameVolumeTrash,
@@ -224,7 +224,7 @@ fn scan_ollama_hub(
                 .collect(),
             lock_evidence: Vec::new(),
             notes: format!(
-                "交叉核对 {manifest_count} 个 Ollama manifest 后，这 {cnt} 个 sha256 blob 未被任何在册模型引用。"
+                "交叉核对 {manifest_count} 个 Ollama manifest 后，这 {cnt} 个 sha256 blob 未被任何在册模型引用（建议先同盘暂存作为备份）。"
             ),
             warnings: vec![format!("检测到无 manifest 引用的孤儿 Ollama blob ({})", format_bytes(sum))],
             children: Vec::new(),
@@ -252,7 +252,7 @@ fn scan_ollama_hub(
             thermal: ThermalTier::from_age_hours(
                 (now - latest_mt).max(0.0) / 3600.0,
                 rules.warm_hours,
-                rules.stale_days_l1,
+                rules.stale_days,
             ),
             initial_tier: RestoreCostTier::L3,
             effective_tier: RestoreCostTier::L3,
@@ -292,7 +292,7 @@ fn extract_ollama_digests(val: &serde_json::Value, out: &mut HashSet<String>) {
 
 /// 扫描 HuggingFace Hub：
 /// 1. `blobs/*.incomplete` 下载中断残片 -> L0；
-/// 2. 同一模型存在多个 `snapshots/<commit>` 历史版本 -> 保留 `refs/main`（或最新）指向版本，裁剪旧快照 -> L1；
+/// 2. 同一模型存在多个 `snapshots/<commit>` 历史版本 -> 保留 `refs/main`（或最新）指向版本，旧快照归入手动处理（建议暂存备份）；
 /// 3. 正式仓库 -> L3 支持跨盘 Junction。
 fn scan_huggingface_hub(
     hub: &ModelHubLocation,
@@ -433,8 +433,8 @@ fn scan_huggingface_hub(
             ntfs_compressed: false,
             deep_latest_mtime: now,
             thermal: ThermalTier::Cold,
-            initial_tier: RestoreCostTier::L1,
-            effective_tier: RestoreCostTier::L1,
+            initial_tier: RestoreCostTier::L2,
+            effective_tier: RestoreCostTier::L2,
             recommended_action: GovernanceAction::SameVolumeTrash,
             available_actions: vec![
                 GovernanceAction::SameVolumeTrash,
@@ -450,7 +450,7 @@ fn scan_huggingface_hub(
                 .map(|(p, _, _)| p.to_string_lossy().into_owned())
                 .collect(),
             lock_evidence: Vec::new(),
-            notes: "已自动保留各仓库 refs/main 指向的当前快照，其余历史 revision 可安全清理。".into(),
+            notes: "已自动保留各仓库 refs/main 指向的当前快照，其余历史 revision 归入手动处理（建议先同盘暂存作为备份）。".into(),
             warnings: vec![format!("检测到 {cnt} 个历史模型 revision 快照")],
             children: Vec::new(),
             metadata: HashMap::new(),
@@ -478,7 +478,7 @@ fn scan_huggingface_hub(
             thermal: ThermalTier::from_age_hours(
                 (now - total_agg.deep_latest_mtime).max(0.0) / 3600.0,
                 rules.warm_hours,
-                rules.stale_days_l1,
+                rules.stale_days,
             ),
             initial_tier: RestoreCostTier::L3,
             effective_tier: RestoreCostTier::L3,
@@ -529,7 +529,7 @@ fn scan_generic_model_hub(
         thermal: ThermalTier::from_age_hours(
             (now - agg.deep_latest_mtime).max(0.0) / 3600.0,
             rules.warm_hours,
-            rules.stale_days_l1,
+            rules.stale_days,
         ),
         initial_tier: RestoreCostTier::L3,
         effective_tier: RestoreCostTier::L3,
@@ -573,7 +573,7 @@ fn collect_large_weight_files(root: &Path, min_bytes: u64, out: &mut Vec<(u64, P
 /// 跨工具大权重三段 BLAKE3 指纹查重：
 /// 1. 先按精确字节大小分桶（无体积冲突的文件零磁盘读取）；
 /// 2. 对同体积候选并行计算头/中/尾各 4 MiB 三段 BLAKE3 指纹；
-/// 3. 过滤已硬链接的条目，输出同盘 `HardlinkDedup`（L1）或跨盘冗余副本提醒（L2）。
+/// 3. 过滤已硬链接的条目，输出同盘 `HardlinkDedup`（手动）或跨盘冗余副本提醒（手动）。
 pub fn detect_duplicate_weights(
     candidates: Vec<(u64, PathBuf)>,
     _min_bytes: u64,
@@ -668,8 +668,8 @@ pub fn detect_duplicate_weights(
                 ntfs_compressed: false,
                 deep_latest_mtime: shallow_mtime(&primary),
                 thermal: ThermalTier::Cold,
-                initial_tier: RestoreCostTier::L1,
-                effective_tier: RestoreCostTier::L1,
+                initial_tier: RestoreCostTier::L2,
+                effective_tier: RestoreCostTier::L2,
                 recommended_action: GovernanceAction::HardlinkDedup,
                 available_actions: vec![
                     GovernanceAction::HardlinkDedup,

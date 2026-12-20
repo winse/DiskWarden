@@ -1,14 +1,17 @@
 use crate::config::DiskWardenConfig;
 use crate::domains::RingRegistry;
 use crate::foundation::audit_store::{AuditStore, GuardianRunRecord};
-use crate::foundation::executor::same_vol_trash::purge_expired_trash;
-use crate::foundation::executor::{CleanupExecutor, GovernanceExecRequest};
+use crate::foundation::executor::same_vol_trash::{
+    build_expired_trash_diff_item, purge_expired_trash_detailed,
+};
+use crate::foundation::executor::{CleanupExecutor, ExecAuditContext, GovernanceExecRequest};
 use crate::foundation::guard::SafetyGuard;
 use crate::foundation::platform_fs::{format_bytes, list_disk_drives};
 use crate::foundation::types::{
     DriveWatermarkStatus, GovernanceAction, GovernanceNode, GuardianConfig, RestoreCostTier,
     RingKind, RulesConfig, WatermarkLevel,
 };
+use crate::models::DiffItem;
 use chrono::Utc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -26,10 +29,9 @@ pub struct GuardianTickEvent {
 /// 纯绿色应用内定时与磁盘低水位守护引擎：
 /// - 绝不写 Windows 注册表开机自启、绝不创建计划任务；
 /// - 仅在 DiskWarden GUI 窗口运行/最小化期间，或显式运行 `diskwarden guard` 期间存活；
-/// - 严格执行恢复成本四级自治契约：
-///   - L0（无锁过冷却）-> 允许自动 fast_purge / retain_latest_n；
-///   - L1（无锁过期沙盒）-> 仅自动移入同盘 .diskwarden-trash（保留 48h 后悔期）；
-///   - L2 / L3 -> 绝不自动动刀，仅汇总 L2 可省告警；
+/// - 严格执行三级自治契约：
+///   - L0 自动直清（无锁过冷却纯孤儿垃圾）-> 允许自动 fast_purge / retain_latest_n；
+///   - L2 手动处理（含原低成本暂存类与重建缓存）与 L3 核心保护 -> 绝不自动动刀，仅汇总待手动处理提醒；
 ///   - 绝不自动终止任何进程（僵尸孤儿进程仅限用户界面显式点击确认）。
 pub struct InAppGuardian {
     pub config: DiskWardenConfig,
@@ -64,7 +66,7 @@ impl InAppGuardian {
             .collect()
     }
 
-    /// 执行一次受恢复成本四级契约与熔断上限严格约束的守护巡检
+    /// 执行一次受三级自治契约与熔断上限严格约束的守护巡检
     pub fn run_once(&self, trigger_reason: &str, dry_run: bool) -> GuardianRunRecord {
         self.run_once_filtered(
             trigger_reason,
@@ -79,7 +81,7 @@ impl InAppGuardian {
         )
     }
 
-    /// 执行按指定环与可选“仅 L0 零成本清理”约束的守护巡检
+    /// 执行按指定环约束的守护巡检（三级自治下仅自动直清 L0，`l0_only` 保留兼容）
     pub fn run_once_filtered(
         &self,
         trigger_reason: &str,
@@ -87,6 +89,7 @@ impl InAppGuardian {
         rings: &[RingKind],
         l0_only: bool,
     ) -> GuardianRunRecord {
+        let _ = l0_only;
         let registry = RingRegistry::default_all(false);
         let report = registry.scan_rings(
             &self.config,
@@ -95,14 +98,7 @@ impl InAppGuardian {
             if rings.is_empty() { None } else { Some(rings) },
             false,
         );
-        if l0_only {
-            let mut cfg_l0 = self.guardian_cfg.clone();
-            cfg_l0.auto_trash_l1 = false;
-            let scoped = Self::new(self.config.clone(), self.rules.clone(), cfg_l0);
-            scoped.run_once_on_nodes(&report.nodes, trigger_reason, dry_run)
-        } else {
-            self.run_once_on_nodes(&report.nodes, trigger_reason, dry_run)
-        }
+        self.run_once_on_nodes(&report.nodes, trigger_reason, dry_run)
     }
 
     /// 在给定节点集合上执行一次自治守护（便于单元测试直接注入可控节点树）
@@ -120,20 +116,19 @@ impl InAppGuardian {
         flatten_leaf_nodes(nodes, &mut flat);
 
         let mut l0_reqs: Vec<GovernanceExecRequest> = Vec::new();
-        let mut l1_reqs: Vec<GovernanceExecRequest> = Vec::new();
         let mut l2_alert_bytes = 0u64;
         let mut budgeted_bytes = 0u64;
         let mut budgeted_items = 0usize;
 
         for node in flat {
-            // L2 / L3 或任何命中硬锁节点：严格禁止自动执行
+            // 手动处理 (L2) / 核心保护 (L3) 或任何命中硬锁节点：严格禁止自动执行
             if node.has_hard_blocker() {
                 continue;
             }
             match node.effective_tier {
                 RestoreCostTier::L3 => continue,
                 RestoreCostTier::L2 => {
-                    l2_alert_bytes += node.reclaimable_bytes.max(node.disk_bytes);
+                    l2_alert_bytes += node.reclaimable_bytes;
                     continue;
                 }
                 RestoreCostTier::L0 => {
@@ -163,93 +158,101 @@ impl InAppGuardian {
                         destination: None,
                     });
                 }
-                RestoreCostTier::L1 => {
-                    if !self.guardian_cfg.auto_trash_l1 {
-                        continue;
-                    }
-                    // 硬链接去重安全且保留全部文件，其它 L1 一律强制使用同盘暂存 same_volume_trash
-                    let est = node.reclaimable_bytes.max(node.disk_bytes);
-                    if est == 0 {
-                        continue;
-                    }
-                    if budgeted_items >= self.guardian_cfg.max_auto_items_per_run
-                        || budgeted_bytes.saturating_add(est)
-                            > self.guardian_cfg.max_auto_reclaim_bytes_per_run
-                    {
-                        continue;
-                    }
-                    let action = if node.recommended_action == GovernanceAction::HardlinkDedup {
-                        // 自动守护保守起见，L1 仅移入同盘暂存，不自动改写模型硬链接
-                        continue;
-                    } else {
-                        GovernanceAction::SameVolumeTrash
-                    };
-                    budgeted_items += 1;
-                    budgeted_bytes += est;
-                    l1_reqs.push(GovernanceExecRequest {
-                        node,
-                        action,
-                        destination: None,
-                    });
-                }
             }
         }
 
+        let t0 = Instant::now();
+        let run_id = format!(
+            "grd_{}_{}",
+            Utc::now().format("%Y%m%d_%H%M%S"),
+            &Uuid::new_v4().simple().to_string()[..6]
+        );
+        let source = match trigger_reason {
+            "low_watermark" => "guardian_auto_low_watermark",
+            "scheduled" => "guardian_auto_scheduled",
+            _ => "guardian_manual",
+        };
+        let title_base = match trigger_reason {
+            "low_watermark" => "应用内守护 · 低水位自动巡检",
+            "scheduled" => "应用内守护 · 定时巡检",
+            _ => "手动应用内守护巡检",
+        };
+        let title = if dry_run {
+            format!("{title_base} (Dry-Run 演练)")
+        } else {
+            title_base.to_string()
+        };
+
         let mut l0_purged_items = 0usize;
         let mut l0_freed_bytes = 0u64;
+        let mut audit_items: Vec<DiffItem> = Vec::new();
         if !l0_reqs.is_empty() {
-            let rep = executor.execute_batch(&l0_reqs, Some(&guard), dry_run);
+            let rep = executor.execute_batch_with_context(
+                &l0_reqs,
+                Some(&guard),
+                dry_run,
+                ExecAuditContext {
+                    source: source.into(),
+                    trigger_reason: trigger_reason.into(),
+                    title: title.clone(),
+                    summary: None,
+                    guardian_run_id: Some(run_id.clone()),
+                    related_operation_id: None,
+                    save_to_audit: false,
+                },
+            );
             for item in &rep.items {
                 if item.status == "success" || item.status == "dry_run" {
                     l0_purged_items += 1;
                     l0_freed_bytes += item.saved_disk_bytes.max(0) as u64;
                 }
             }
+            audit_items.extend(rep.items);
         }
 
-        let mut l1_trashed_items = 0usize;
-        let mut l1_trashed_bytes = 0u64;
-        if !l1_reqs.is_empty() {
-            let rep = executor.execute_batch(&l1_reqs, Some(&guard), dry_run);
-            for item in &rep.items {
-                if item.status == "success" || item.status == "dry_run" {
-                    l1_trashed_items += 1;
-                    l1_trashed_bytes += item.saved_disk_bytes.max(0) as u64;
-                }
-            }
+        // 顺带回收用户手动暂存备份中后悔期（默认 48h）已满的条目，并合并入本次守护统一审计记录
+        let expired_res = purge_expired_trash_detailed(&audit, dry_run);
+        let expired_cnt = expired_res.count;
+        let expired_freed = expired_res.freed_bytes;
+        if let Some(exp_item) = build_expired_trash_diff_item(&expired_res, dry_run) {
+            audit_items.push(exp_item);
         }
-
-        // 顺带回收后悔期（默认 48h）已满的同盘暂存区条目
-        let (expired_cnt, expired_freed, _errs) = purge_expired_trash(&audit, dry_run);
 
         let summary = format!(
-            "[{}] L0 自动直清 {} 项 ({}) | L1 同盘暂存 {} 项 ({}) | 到期暂存销毁 {} 项 ({}) | L2 待人工提醒 {}",
+            "[{}] 自动直清 {} 项 ({}) | 到期暂存备份清理 {} 项 ({}) | 待手动处理提醒 {}",
             if dry_run { "演练" } else { trigger_reason },
             l0_purged_items,
             format_bytes(l0_freed_bytes),
-            l1_trashed_items,
-            format_bytes(l1_trashed_bytes),
             expired_cnt,
             format_bytes(expired_freed),
             format_bytes(l2_alert_bytes)
         );
 
+        let audit_report = audit.record_event(
+            source,
+            trigger_reason,
+            &title,
+            &summary,
+            dry_run,
+            t0.elapsed().as_secs_f64(),
+            audit_items,
+            Some(run_id.clone()),
+            None,
+        );
+
         let rec = GuardianRunRecord {
-            run_id: format!(
-                "grd_{}_{}",
-                Utc::now().format("%Y%m%d_%H%M%S"),
-                &Uuid::new_v4().simple().to_string()[..6]
-            ),
-            started_at: Utc::now().to_rfc3339(),
+            run_id,
+            started_at: audit_report.created_at.clone(),
             trigger_reason: trigger_reason.to_string(),
             dry_run,
             l0_purged_items,
             l0_freed_bytes,
-            l1_trashed_items,
-            l1_trashed_bytes,
+            l1_trashed_items: 0,
+            l1_trashed_bytes: 0,
             expired_trash_purged_bytes: expired_freed,
             l2_alert_bytes,
             summary,
+            operation_id: Some(audit_report.operation_id),
         };
         let _ = audit.save_guardian_run(&rec);
         rec

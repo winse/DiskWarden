@@ -10,7 +10,7 @@ use crate::foundation::scanner::{
     now_unix_secs, scan_shallow_buckets, scan_tree_aggregate, BucketScanItem,
 };
 use crate::foundation::types::{
-    GovernanceAction, GovernanceNode, RestoreCostTier, RingKind, RulesConfig, ThermalTier,
+    GovernanceAction, GovernanceNode, LockKind, RestoreCostTier, RingKind, RulesConfig, ThermalTier,
 };
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -151,14 +151,15 @@ pub fn scan_sandbox_roots(
             let age_hours = if item.agg.deep_latest_mtime > 0.0 {
                 (now - item.agg.deep_latest_mtime).max(0.0) / 3600.0
             } else {
-                (rules.stale_days_l1 * 24 + 1) as f64
+                (rules.stale_days * 24 + 1) as f64
             };
             let thermal =
-                ThermalTier::from_age_hours(age_hours, rules.warm_hours, rules.stale_days_l1);
+                ThermalTier::from_age_hours(age_hours, rules.warm_hours, rules.stale_days);
 
             let (init_tier, init_action) = match thermal {
-                ThermalTier::Cold => (RestoreCostTier::L1, GovernanceAction::SameVolumeTrash),
-                ThermalTier::Warm => (RestoreCostTier::L2, GovernanceAction::SameVolumeTrash),
+                ThermalTier::Cold | ThermalTier::Warm => {
+                    (RestoreCostTier::L2, GovernanceAction::SameVolumeTrash)
+                }
                 ThermalTier::Hot | ThermalTier::Unknown => {
                     (RestoreCostTier::L3, GovernanceAction::ManualOnly)
                 }
@@ -181,8 +182,7 @@ pub fn scan_sandbox_roots(
                 path: item.bucket_path.to_string_lossy().into_owned(),
                 logical_bytes: item.agg.logical_bytes,
                 disk_bytes: item.agg.disk_bytes,
-                reclaimable_bytes: if matches!(init_tier, RestoreCostTier::L0 | RestoreCostTier::L1)
-                {
+                reclaimable_bytes: if thermal == ThermalTier::Cold {
                     item.agg.disk_bytes
                 } else {
                     0
@@ -203,15 +203,20 @@ pub fn scan_sandbox_roots(
                 clear_children_only: false,
                 retain_keep_n: None,
                 retain_hash_dirs_only: false,
-                min_age_hours: rules.stale_days_l1 * 24,
+                min_age_hours: rules.stale_days * 24,
                 keep_file_globs: Vec::new(),
                 member_paths: Vec::new(),
                 lock_evidence: Vec::new(),
                 notes: format!(
-                    "深层末次改动 {:.1} 天前 | 文件数 {} | 簇损耗 {}",
+                    "深层末次改动 {:.1} 天前 | 文件数 {} | 簇损耗 {}{}",
                     age_hours / 24.0,
                     item.agg.file_count,
-                    format_bytes(item.agg.cluster_waste_bytes)
+                    format_bytes(item.agg.cluster_waste_bytes),
+                    if matches!(thermal, ThermalTier::Cold | ThermalTier::Warm) {
+                        " · 手动处理（建议先同盘暂存作为备份）"
+                    } else {
+                        ""
+                    }
                 ),
                 warnings,
                 children: Vec::new(),
@@ -219,9 +224,13 @@ pub fn scan_sandbox_roots(
             };
 
             guard_with_refs.evaluate_node(&mut node, false, false);
+            let has_expired_lease = node
+                .lock_evidence
+                .iter()
+                .any(|e| e.kind == LockKind::ActiveLease && !e.is_hard_blocker);
             if node.effective_tier == RestoreCostTier::L3 {
                 node.reclaimable_bytes = 0;
-            } else if node.effective_tier == RestoreCostTier::L1 {
+            } else if thermal == ThermalTier::Cold || has_expired_lease {
                 node.reclaimable_bytes = node.disk_bytes;
             }
             node
@@ -438,7 +447,7 @@ fn build_worktree_node(
     } else {
         0.0
     };
-    let thermal = ThermalTier::from_age_hours(age_h, rules.warm_hours, rules.stale_days_l1);
+    let thermal = ThermalTier::from_age_hours(age_h, rules.warm_hours, rules.stale_days);
     let gh = inspect_git_worktree_health(wt_path);
     let branch_display = if !gh.branch.is_empty() {
         gh.branch.clone()
@@ -448,13 +457,13 @@ fn build_worktree_node(
         "worktree".into()
     };
 
-    let (init_tier, init_action) = if gh.is_git_dir && !gh.is_safe_to_reclaim() {
+    let is_dirty_protected = gh.is_git_dir && !gh.is_safe_to_reclaim();
+    let (init_tier, init_action) = if is_dirty_protected {
         (RestoreCostTier::L3, GovernanceAction::ManualOnly)
-    } else if thermal == ThermalTier::Hot {
-        (RestoreCostTier::L2, GovernanceAction::SameVolumeTrash)
     } else {
-        (RestoreCostTier::L1, GovernanceAction::SameVolumeTrash)
+        (RestoreCostTier::L2, GovernanceAction::SameVolumeTrash)
     };
+    let reclaimable_clean = !is_dirty_protected && thermal != ThermalTier::Hot;
 
     let wt_name = wt_path
         .file_name()
@@ -474,11 +483,7 @@ fn build_worktree_node(
         path: wt_path.to_string_lossy().into_owned(),
         logical_bytes: agg.logical_bytes,
         disk_bytes: agg.disk_bytes,
-        reclaimable_bytes: if matches!(init_tier, RestoreCostTier::L0 | RestoreCostTier::L1) {
-            agg.disk_bytes
-        } else {
-            0
-        },
+        reclaimable_bytes: if reclaimable_clean { agg.disk_bytes } else { 0 },
         cluster_waste_bytes: agg.cluster_waste_bytes,
         file_count: agg.file_count,
         ntfs_compressed: agg.ntfs_compressed,
@@ -498,7 +503,11 @@ fn build_worktree_node(
         keep_file_globs: Vec::new(),
         member_paths: Vec::new(),
         lock_evidence: Vec::new(),
-        notes: gh.summary,
+        notes: if is_dirty_protected {
+            gh.summary
+        } else {
+            format!("{} · 手动处理（建议先同盘暂存作为备份）", gh.summary)
+        },
         warnings: Vec::new(),
         children: Vec::new(),
         metadata: meta,
@@ -617,7 +626,7 @@ pub fn scan_playwright_browsers(
         thermal: ThermalTier::from_age_hours(
             (now - latest_mt).max(0.0) / 3600.0,
             rules.warm_hours,
-            rules.stale_days_l1,
+            rules.stale_days,
         ),
         initial_tier: RestoreCostTier::L2,
         effective_tier: RestoreCostTier::L2,

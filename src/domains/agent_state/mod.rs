@@ -198,8 +198,8 @@ pub fn scan_cursor_zombie_workspaces(
         ntfs_compressed: false,
         deep_latest_mtime: latest_mt,
         thermal: ThermalTier::Cold,
-        initial_tier: RestoreCostTier::L1,
-        effective_tier: RestoreCostTier::L1,
+        initial_tier: RestoreCostTier::L2,
+        effective_tier: RestoreCostTier::L2,
         recommended_action: GovernanceAction::SameVolumeTrash,
         available_actions: vec![
             GovernanceAction::SameVolumeTrash,
@@ -213,7 +213,10 @@ pub fn scan_cursor_zombie_workspaces(
         keep_file_globs: Vec::new(),
         member_paths,
         lock_evidence: Vec::new(),
-        notes: format!("原项目已删除或超 60 天未打开的 workspaceStorage 缓存: {}", preview.join(" | ")),
+        notes: format!(
+            "原项目已删除或超 60 天未打开的 workspaceStorage 缓存（手动处理，建议先同盘暂存作为备份）: {}",
+            preview.join(" | ")
+        ),
         warnings: vec![format!("发现 {} 个僵尸/超期工作区缓存目录", zombie_dirs.len())],
         children: Vec::new(),
         metadata: HashMap::new(),
@@ -374,7 +377,7 @@ fn convert_sub_asset(tool_id: &str, node: &AssetNode, guard: &SafetyGuard) -> Go
             sql_reclaim,
         )
     } else if node.cleanup_tier == "safe" {
-        // 区分零成本 L0 纯临时缓存 vs 低成本 L1 快照/遗留副本
+        // 区分零成本 L0 纯临时缓存 vs 手动处理（建议先同盘暂存作为备份）的快照/遗留副本
         let is_l0 = lower.contains("tmp")
             || lower.contains("cache")
             || lower.contains("updater")
@@ -395,7 +398,7 @@ fn convert_sub_asset(tool_id: &str, node: &AssetNode, guard: &SafetyGuard) -> Go
             )
         } else {
             (
-                RestoreCostTier::L1,
+                RestoreCostTier::L2,
                 GovernanceAction::SameVolumeTrash,
                 vec![
                     GovernanceAction::SameVolumeTrash,

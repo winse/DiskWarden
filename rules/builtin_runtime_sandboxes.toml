@@ -1,7 +1,7 @@
 # DiskWarden v3.0 内置 Agent 并行派生沙盒与保护白名单配置
 
 warm_hours = 24
-stale_days_l1 = 4
+stale_days = 4
 
 # 永久保护白名单通配模式（命中则强制标为 L3 不可再生资产）
 protected_globs = [

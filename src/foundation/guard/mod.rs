@@ -129,12 +129,12 @@ impl SafetyGuard {
                 file_path,
             } => {
                 extra_keep_globs.extend(lease.keep_globs.clone());
-                lease_override_tier = Some(RestoreCostTier::L1);
+                lease_override_tier = Some(RestoreCostTier::L2);
                 evidence.push(LockEvidence {
                     kind: LockKind::ActiveLease,
                     is_hard_blocker: false,
                     summary: format!(
-                        "沙盒租约已过期 {:.1}h ({} · 可按 L1 回收)",
+                        "沙盒租约已过期 {:.1}h ({} · 已转入手动处理，建议暂存备份)",
                         overdue_hours, lease.owner
                     ),
                     detail: format!(

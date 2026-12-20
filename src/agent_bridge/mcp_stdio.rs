@@ -1,7 +1,7 @@
 use crate::config::DiskWardenConfig;
 use crate::domains::RingRegistry;
 use crate::foundation::audit_store::AuditStore;
-use crate::foundation::executor::{CleanupExecutor, GovernanceExecRequest};
+use crate::foundation::executor::{CleanupExecutor, ExecAuditContext, GovernanceExecRequest};
 use crate::foundation::guard::ref_and_lease::{
     inspect_sandbox_lease, write_sandbox_lease, LeaseStatus,
 };
@@ -12,6 +12,7 @@ use crate::foundation::types::{
     DriveWatermarkStatus, GovernanceAction, GovernanceNode, LockKind, RestoreCostTier, RingKind,
     SandboxLease, WatermarkLevel,
 };
+use crate::models::{AffectedPathDetail, DiffItem};
 use chrono::{Duration, Utc};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -150,7 +151,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "register_scratch_lease",
-            "description": "为 AI Agent 创建的临时实验目录或 Git Worktree 登记 .diskwarden.toml 沙盒租约：有效期内按 L3 保护，到期自动降级为 L1 同盘暂存回收，并自动保留 keep_deliverables 匹配文件。",
+            "description": "为 AI Agent 创建的临时实验目录或 Git Worktree 登记 .diskwarden.toml 沙盒租约：有效期内按核心保护 (L3) 锁定，到期后转入手动处理并建议同盘暂存作为备份（自动保留 keep_deliverables 匹配文件）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -197,7 +198,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "inspect_reclaimable_bloat",
-            "description": "只读查询当前机器五环磁盘空间分布与 L0/L1/L2 可回收摘要，辅助存储诊断。",
+            "description": "只读查询当前机器五环磁盘空间分布与自动直清 (L0) / 手动处理可回收摘要，辅助存储诊断。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -218,7 +219,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
 fn dispatch_tool_call(name: &str, args: &Value, config: &DiskWardenConfig) -> Value {
     match name {
         "disk_guardian_status" => tool_disk_guardian_status(config),
-        "register_scratch_lease" => tool_register_scratch_lease(args),
+        "register_scratch_lease" => tool_register_scratch_lease(args, config),
         "reclaim_completed_scratch" => tool_reclaim_completed_scratch(args, config),
         "inspect_reclaimable_bloat" => tool_inspect_reclaimable_bloat(args, config),
         other => mcp_error(format!("未知工具: {other}")),
@@ -263,7 +264,7 @@ fn tool_disk_guardian_status(config: &DiskWardenConfig) -> Value {
     mcp_ok(&payload)
 }
 
-fn tool_register_scratch_lease(args: &Value) -> Value {
+fn tool_register_scratch_lease(args: &Value, config: &DiskWardenConfig) -> Value {
     let Some(path_str) = args.get("path").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
         return mcp_error("缺少必填参数 path".into());
     };
@@ -318,13 +319,43 @@ fn tool_register_scratch_lease(args: &Value) -> Value {
         keep_globs,
     };
 
+    let audit = AuditStore::new(config.history_db_path());
     match write_sandbox_lease(target, &lease) {
-        Ok(file_path) => mcp_ok(&json!({
-            "registered": true,
-            "lease_file": file_path.to_string_lossy(),
-            "lease": lease,
-        })),
-        Err(e) => mcp_error(format!("写入沙盒租约失败: {e}")),
+        Ok(file_path) => {
+            let detail = format!(
+                "owner={}, purpose={}, ttl={}h, expires={}, keep={:?}",
+                lease.owner, lease.purpose, ttl_hours, lease.expires_at, lease.keep_globs
+            );
+            let op = audit.record_lease_action(
+                "mcp",
+                "register_sandbox_lease",
+                "MCP 登记沙盒租约 (.diskwarden.toml)",
+                target,
+                &file_path,
+                &format!("MCP 已登记沙盒租约：{} ({}h)", target.display(), ttl_hours),
+                &detail,
+                true,
+            );
+            mcp_ok(&json!({
+                "registered": true,
+                "operation_id": op.operation_id,
+                "lease_file": file_path.to_string_lossy(),
+                "lease": lease,
+            }))
+        }
+        Err(e) => {
+            let _ = audit.record_lease_action(
+                "mcp",
+                "register_sandbox_lease",
+                "MCP 登记沙盒租约（失败）",
+                target,
+                &lease_file_path(target),
+                &format!("MCP 登记沙盒租约失败：{e}"),
+                &e.to_string(),
+                false,
+            );
+            mcp_error(format!("写入沙盒租约失败: {e}"))
+        }
     }
 }
 
@@ -380,6 +411,54 @@ fn tool_reclaim_completed_scratch(args: &Value, config: &DiskWardenConfig) -> Va
     let hard_blockers: Vec<&crate::foundation::types::LockEvidence> =
         evidence.iter().filter(|e| e.is_hard_blocker).collect();
     if !hard_blockers.is_empty() {
+        let agg_b = scan_tree_aggregate(target);
+        let audit = AuditStore::new(config.history_db_path());
+        let blocker_desc = hard_blockers
+            .iter()
+            .map(|b| format!("{} ({})", b.summary, b.detail))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let affected = hard_blockers
+            .iter()
+            .map(|b| AffectedPathDetail {
+                path: target.to_string_lossy().into_owned(),
+                outcome: "skipped".into(),
+                bytes: agg_b.disk_bytes,
+                target_path: None,
+                note: format!("{} · {}", b.summary, b.detail),
+            })
+            .collect();
+        let item = DiffItem {
+            path: target.to_string_lossy().into_owned(),
+            tool_id: "mcp_reclaim".into(),
+            strategy: action.as_str().into(),
+            reversible: action.is_reversible(),
+            status: "skipped".into(),
+            before_logical_bytes: agg_b.logical_bytes,
+            before_disk_bytes: agg_b.disk_bytes,
+            after_logical_bytes: agg_b.logical_bytes,
+            after_disk_bytes: agg_b.disk_bytes,
+            saved_disk_bytes: 0,
+            message: format!("SafetyGuard 检测到硬性保护锁，已阻断 MCP 回收：{blocker_desc}"),
+            item_name: target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| target.display().to_string()),
+            ring: RingKind::AgentSprawl.code().into(),
+            affected_paths: affected,
+            ..Default::default()
+        };
+        let _ = audit.record_event(
+            "mcp",
+            "mcp:reclaim_completed_scratch",
+            "MCP 安全回收被风控阻断",
+            &format!("MCP 回收 {} 被风控拦截（{} 条硬锁）", target.display(), hard_blockers.len()),
+            dry_run,
+            0.0,
+            vec![item],
+            None,
+            None,
+        );
         return mcp_error(
             serde_json::to_string_pretty(&json!({
                 "blocked": true,
@@ -391,14 +470,15 @@ fn tool_reclaim_completed_scratch(args: &Value, config: &DiskWardenConfig) -> Va
     }
 
     let agg = scan_tree_aggregate(target);
+    let node_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| target.display().to_string());
     let node = GovernanceNode {
         id: format!("mcp:reclaim:{}", target.display()),
         ring: RingKind::AgentSprawl,
         provider_id: "mcp_reclaim".into(),
-        name: target
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| target.display().to_string()),
+        name: node_name.clone(),
         path: target.to_string_lossy().into_owned(),
         logical_bytes: agg.logical_bytes,
         disk_bytes: agg.disk_bytes,
@@ -408,8 +488,8 @@ fn tool_reclaim_completed_scratch(args: &Value, config: &DiskWardenConfig) -> Va
         ntfs_compressed: agg.ntfs_compressed,
         deep_latest_mtime: agg.deep_latest_mtime,
         thermal: crate::foundation::types::ThermalTier::Cold,
-        initial_tier: RestoreCostTier::L1,
-        effective_tier: RestoreCostTier::L1,
+        initial_tier: RestoreCostTier::L2,
+        effective_tier: RestoreCostTier::L2,
         recommended_action: action,
         available_actions: vec![action],
         clear_children_only: false,
@@ -427,7 +507,7 @@ fn tool_reclaim_completed_scratch(args: &Value, config: &DiskWardenConfig) -> Va
 
     let executor = CleanupExecutor::new(config.clone(), gcfg);
     // 已完成前置校验（并处理了 force_expire_lease），传入 None 避免 ActiveLease 二次阻断，但其他硬锁均已拦截
-    let report = executor.execute_batch(
+    let report = executor.execute_batch_with_context(
         &[GovernanceExecRequest {
             node,
             action,
@@ -435,6 +515,19 @@ fn tool_reclaim_completed_scratch(args: &Value, config: &DiskWardenConfig) -> Va
         }],
         None,
         dry_run,
+        ExecAuditContext {
+            source: "mcp".into(),
+            trigger_reason: "mcp:reclaim_completed_scratch".into(),
+            title: format!(
+                "MCP 安全回收沙盒 · {}{}",
+                node_name,
+                if dry_run { " (演练)" } else { "" }
+            ),
+            summary: None,
+            guardian_run_id: None,
+            related_operation_id: None,
+            save_to_audit: true,
+        },
     );
     mcp_ok(&json!({
         "reclaimed": true,
@@ -484,7 +577,7 @@ fn tool_inspect_reclaimable_bloat(args: &Value, config: &DiskWardenConfig) -> Va
             "disk_bytes": report.total_disk_bytes,
             "reclaimable_bytes": report.total_reclaimable_bytes,
             "l0_reclaimable": format_bytes(report.total_l0_reclaimable_bytes),
-            "l1_reclaimable": format_bytes(report.total_l1_reclaimable_bytes),
+            "manual_reclaimable": format_bytes(report.total_l2_reclaimable_bytes),
             "l2_reclaimable": format_bytes(report.total_l2_reclaimable_bytes),
             "l3_protected": format_bytes(report.total_l3_protected_bytes),
         },

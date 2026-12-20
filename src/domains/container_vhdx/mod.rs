@@ -4,7 +4,7 @@ use crate::foundation::discovery::DiscoveredEnvironment;
 use crate::foundation::executor::vhdx_compact::{
     is_wsl_sparse_vhd_enabled, list_running_wsl_distros, query_running_wsl_used_bytes,
 };
-use crate::foundation::guard::docker_mount::run_docker_silent;
+use crate::foundation::guard::docker_mount::{run_docker_silent, DockerMountRecord};
 use crate::foundation::guard::SafetyGuard;
 use crate::foundation::platform_fs::{format_bytes, normalize_path_key};
 use crate::foundation::scanner::shallow_mtime;
@@ -45,8 +45,13 @@ impl CleanupDomainProvider for ContainerVhdxDomain {
         let mut nodes = Vec::new();
 
         // 1. Docker system df 空间透视（若 Docker 未启动则优雅跳过）
+        let docker_vhdx_hint = env
+            .docker_vhdx_paths
+            .iter()
+            .find(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned());
         if self.query_docker_cli {
-            nodes.extend(scan_docker_system_df(guard));
+            nodes.extend(scan_docker_system_df(guard, docker_vhdx_hint.as_deref()));
         }
 
         // 2. 跨全盘 WSL2 / Docker .vhdx 虚拟磁盘空洞诊断（普通权限零弹窗只读探测）
@@ -148,6 +153,9 @@ impl CleanupDomainProvider for ContainerVhdxDomain {
 
             let mut meta_map = HashMap::new();
             meta_map.insert("sparse_vhd_enabled".into(), sparse_enabled.to_string());
+            if let Some(dn) = &distro_opt {
+                meta_map.insert("distro_name".into(), dn.clone());
+            }
             if let Some(used) = internal_used {
                 meta_map.insert("internal_used_bytes".into(), used.to_string());
             }
@@ -195,7 +203,10 @@ impl CleanupDomainProvider for ContainerVhdxDomain {
     }
 }
 
-fn scan_docker_system_df(guard: &SafetyGuard) -> Vec<GovernanceNode> {
+fn scan_docker_system_df(
+    guard: &SafetyGuard,
+    docker_vhdx_path: Option<&str>,
+) -> Vec<GovernanceNode> {
     let Some(raw) = run_docker_silent(&["system", "df", "--format", "{{json .}}"]) else {
         return Vec::new();
     };
@@ -206,6 +217,7 @@ fn scan_docker_system_df(guard: &SafetyGuard) -> Vec<GovernanceNode> {
         .iter()
         .filter(|m| m.is_running)
         .count();
+    let bind_mounts_json = serialize_docker_bind_mounts(&guard.docker.mounts);
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -248,6 +260,22 @@ fn scan_docker_system_df(guard: &SafetyGuard) -> Vec<GovernanceNode> {
             warnings.push(format!("Docker 可回收空间约 {}", format_bytes(reclaim_bytes)));
         }
 
+        let mut meta = HashMap::from([
+            ("docker_cli_hint".into(), cli_hint.into()),
+            ("docker_kind".into(), kind.into()),
+            ("docker_running_mounts".into(), running_mounts.to_string()),
+            ("docker_total_count".into(), total_cnt.into()),
+            ("docker_active_count".into(), active_cnt.into()),
+            ("docker_size_raw".into(), size_str.into()),
+            ("docker_reclaimable_raw".into(), reclaim_str.into()),
+        ]);
+        if let Some(vhdx) = docker_vhdx_path {
+            meta.insert("docker_vhdx_path".into(), vhdx.to_string());
+        }
+        if kind == "Containers" && !bind_mounts_json.is_empty() {
+            meta.insert("docker_bind_mounts_json".into(), bind_mounts_json.clone());
+        }
+
         nodes.push(GovernanceNode {
             id: format!("r5:docker:{}", kind.to_ascii_lowercase().replace(' ', "_")),
             ring: RingKind::ContainerVhdx,
@@ -278,11 +306,51 @@ fn scan_docker_system_df(guard: &SafetyGuard) -> Vec<GovernanceNode> {
             ),
             warnings,
             children: Vec::new(),
-            metadata: HashMap::from([("docker_cli_hint".into(), cli_hint.into())]),
+            metadata: meta,
         });
     }
 
     nodes
+}
+
+/// 将 Docker 容器 Bind-Mount 快照序列化为去重、按运行态优先排序的紧凑 JSON（供前端展开详情展示宿主机路径）
+pub fn serialize_docker_bind_mounts(mounts: &[DockerMountRecord]) -> String {
+    if mounts.is_empty() {
+        return String::new();
+    }
+    let mut rows: Vec<&DockerMountRecord> = mounts.iter().collect();
+    rows.sort_by(|a, b| {
+        b.is_running
+            .cmp(&a.is_running)
+            .then_with(|| a.container_name.cmp(&b.container_name))
+            .then_with(|| a.host_source.cmp(&b.host_source))
+            .then_with(|| a.destination.cmp(&b.destination))
+    });
+    let mut seen = HashSet::new();
+    let mut arr = Vec::new();
+    for m in rows {
+        let host = m.host_source.to_string_lossy().into_owned();
+        let dedup_key = (
+            m.container_name.clone(),
+            normalize_path_key(&m.host_source),
+            m.destination.clone(),
+        );
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+        arr.push(serde_json::json!({
+            "container": m.container_name,
+            "state": m.state,
+            "running": m.is_running,
+            "host": host,
+            "dest": m.destination,
+        }));
+    }
+    if arr.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&arr).unwrap_or_default()
+    }
 }
 
 /// 解析 Docker `Size` / `Reclaimable` 字符串（如 `"14.2GB"`, `"832MB (76%)"`, `"1.5kB"`）

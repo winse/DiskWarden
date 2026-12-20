@@ -78,14 +78,13 @@ impl fmt::Display for RingKind {
     }
 }
 
-/// 恢复成本四级自治矩阵 (L0 / L1 / L2 / L3)
+/// 恢复成本三级自治矩阵 (L0 自动直清 / L2 手动处理 / L3 核心保护)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum RestoreCostTier {
-    /// L0：零恢复成本（纯孤儿垃圾）—— 允许应用内自动守护 fast_purge 极速直删
+    /// L0：零恢复成本（纯孤儿垃圾）—— 允许应用内自动守护 fast_purge / retain_latest_n 极速直清
     L0,
-    /// L1：低恢复成本（可瞬时回滚沙盒）—— 允许自动守护移入同盘 .diskwarden-trash 暂存区
-    L1,
-    /// L2：中/高重建成本（重下载/重编译/需停服务）—— 绝不自动动刀，仅提醒与手动执行
+    /// L2（手动处理）：含原低成本暂存类与中/高重建成本项 —— 绝不自动动刀，由用户手动核对执行（低成本类建议先暂存作为备份）
+    #[serde(alias = "L1")]
     L2,
     /// L3：不可再生资产（核心记忆/正式权重/孤本/活锁）—— 永久保护禁删
     L3,
@@ -101,7 +100,6 @@ impl RestoreCostTier {
     pub fn code(&self) -> &'static str {
         match self {
             RestoreCostTier::L0 => "L0",
-            RestoreCostTier::L1 => "L1",
             RestoreCostTier::L2 => "L2",
             RestoreCostTier::L3 => "L3",
         }
@@ -109,23 +107,21 @@ impl RestoreCostTier {
 
     pub fn label(&self) -> &'static str {
         match self {
-            RestoreCostTier::L0 => "L0 零成本可直清",
-            RestoreCostTier::L1 => "L1 建议同盘暂存",
-            RestoreCostTier::L2 => "L2 重建缓存/手动",
-            RestoreCostTier::L3 => "L3 核心保护/活锁",
+            RestoreCostTier::L0 => "自动直清 (L0 零成本)",
+            RestoreCostTier::L2 => "手动处理",
+            RestoreCostTier::L3 => "核心保护 / 活锁",
         }
     }
 
     pub fn auto_guardian_allowed(&self) -> bool {
-        matches!(self, RestoreCostTier::L0 | RestoreCostTier::L1)
+        matches!(self, RestoreCostTier::L0)
     }
 
     pub fn from_str_loose(s: &str) -> Self {
         match s.trim().to_ascii_uppercase().as_str() {
-            "L0" => RestoreCostTier::L0,
-            "L1" => RestoreCostTier::L1,
-            "L2" => RestoreCostTier::L2,
-            "L3" => RestoreCostTier::L3,
+            "L0" | "AUTO" => RestoreCostTier::L0,
+            "L1" | "L2" | "MANUAL" => RestoreCostTier::L2,
+            "L3" | "PROTECTED" => RestoreCostTier::L3,
             _ => RestoreCostTier::L2,
         }
     }
@@ -246,7 +242,7 @@ impl GovernanceAction {
     pub fn label(&self) -> &'static str {
         match self {
             GovernanceAction::FastPurge => "极速直删 (fast_purge)",
-            GovernanceAction::SameVolumeTrash => "同盘瞬移暂存 (48h 可撤销)",
+            GovernanceAction::SameVolumeTrash => "同盘暂存备份 (48h 可撤销)",
             GovernanceAction::RetainLatestN => "保留最新 N 项裁剪",
             GovernanceAction::SafeQuarantine => "跨盘安全隔离 (可还原)",
             GovernanceAction::RelocateJunction => "跨盘迁移 + Junction",
@@ -420,7 +416,6 @@ pub struct RingSummary {
     pub total_disk_bytes: u64,
     pub total_reclaimable_bytes: u64,
     pub l0_bytes: u64,
-    pub l1_bytes: u64,
     pub l2_bytes: u64,
     pub l3_bytes: u64,
     pub locked_count: usize,
@@ -437,7 +432,6 @@ pub struct FullGovernanceReport {
     pub total_disk_bytes: u64,
     pub total_reclaimable_bytes: u64,
     pub total_l0_reclaimable_bytes: u64,
-    pub total_l1_reclaimable_bytes: u64,
     pub total_l2_reclaimable_bytes: u64,
     pub total_l3_protected_bytes: u64,
     pub discovered_workspace_roots: Vec<String>,
@@ -542,7 +536,7 @@ pub struct CustomRuleSpec {
     pub min_age_hours: u64,
     #[serde(default)]
     pub keep_latest_n: Option<usize>,
-    #[serde(default = "default_l1")]
+    #[serde(default = "default_l2")]
     pub restore_cost: String,
     #[serde(default = "default_same_vol_trash")]
     pub action: String,
@@ -568,8 +562,8 @@ pub struct BuiltinWorkspaceBundle {
 pub struct BuiltinSandboxBundle {
     #[serde(default = "default_24")]
     pub warm_hours: u64,
-    #[serde(default = "default_4")]
-    pub stale_days_l1: u64,
+    #[serde(alias = "stale_days_l1", default = "default_4")]
+    pub stale_days: u64,
     #[serde(default)]
     pub protected_globs: Vec<String>,
     #[serde(default)]
@@ -594,8 +588,8 @@ pub struct RulesConfig {
     pub protected_globs: Vec<String>,
     #[serde(default = "default_24")]
     pub warm_hours: u64,
-    #[serde(default = "default_4")]
-    pub stale_days_l1: u64,
+    #[serde(alias = "stale_days_l1", default = "default_4")]
+    pub stale_days: u64,
 }
 
 impl Default for RulesConfig {
@@ -623,7 +617,7 @@ impl RulesConfig {
             extra_workspace_roots: Vec::new(),
             protected_globs: sb.protected_globs,
             warm_hours: sb.warm_hours,
-            stale_days_l1: sb.stale_days_l1,
+            stale_days: sb.stale_days,
         }
     }
 }
@@ -645,13 +639,10 @@ pub struct GuardianConfig {
     /// 低水位自动触发阈值 (GB)
     #[serde(default = "default_10")]
     pub critical_free_gb: u64,
-    /// 允许自动清理 L0（零恢复成本孤儿垃圾）
+    /// 允许自动清理 L0（零恢复成本孤儿垃圾）；手动项与保护项绝不自动动刀
     #[serde(default = "default_true")]
     pub auto_purge_l0: bool,
-    /// 允许自动移入同盘暂存区 L1（低恢复成本过期沙盒）
-    #[serde(default = "default_true")]
-    pub auto_trash_l1: bool,
-    /// 同盘 .diskwarden-trash 后悔期保留小时数（默认 48h）
+    /// 手动同盘暂存备份（.diskwarden-trash）后悔期保留小时数（默认 48h）
     #[serde(default = "default_48")]
     pub trash_retention_hours: u64,
     /// 单次自动守护最大清理字节数熔断上限（默认 50 GB）
@@ -671,7 +662,6 @@ impl Default for GuardianConfig {
             warning_free_gb: 20,
             critical_free_gb: 10,
             auto_purge_l0: true,
-            auto_trash_l1: true,
             trash_retention_hours: 48,
             max_auto_reclaim_bytes_per_run: default_max_auto_bytes(),
             max_auto_items_per_run: 120,
@@ -735,9 +725,6 @@ fn default_max_auto_bytes() -> u64 {
 }
 fn default_l0() -> String {
     "L0".into()
-}
-fn default_l1() -> String {
-    "L1".into()
 }
 fn default_l2() -> String {
     "L2".into()

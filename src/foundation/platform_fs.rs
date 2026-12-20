@@ -5,9 +5,12 @@ pub use crate::platform_fs::{
     remove_directory_junction, same_volume, walk_tree_visit, FileSizeInfo, TreeEntry,
 };
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// 规范化路径为统一可比对小写键（Windows 去除 \\?\ 前缀与尾部反斜杠）
 pub fn normalize_path_key(path: &Path) -> String {
@@ -340,4 +343,282 @@ pub fn get_file_identity(path: &Path) -> Option<FileIdentity> {
 #[cfg(not(windows))]
 pub fn get_file_identity(_path: &Path) -> Option<FileIdentity> {
     None
+}
+
+/// 判断字符串是否为本机系统文件系统路径（排除 `docker://`、`http://` 等虚拟协议路径，零磁盘 I/O）
+pub fn is_system_path(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.contains("://") {
+        return false;
+    }
+    // Windows 扩展路径或 UNC 路径: \\?\C:\..., \\?\UNC\..., \\server\share
+    if s.starts_with(r"\\") {
+        return s.len() >= 3;
+    }
+    // Windows 盘符绝对路径: C:\..., C:/..., 或 C:
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return b.len() == 2 || b[2] == b'\\' || b[2] == b'/';
+    }
+    // 非 Windows 平台支持 POSIX 绝对路径
+    #[cfg(not(windows))]
+    {
+        if s.starts_with('/') {
+            return true;
+        }
+    }
+    false
+}
+
+/// 将路径规范化为 Windows Explorer 可靠识别的格式（去除 `\\?\` 前缀、统一反斜杠、裁剪非根目录尾部分隔符）
+pub fn normalize_windows_explorer_path(raw: &str) -> String {
+    let cleaned = raw.trim().replace('"', "");
+    let stripped = if let Some(rest) = cleaned
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| cleaned.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = cleaned.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        cleaned
+    };
+
+    let unified = stripped.replace('/', "\\");
+    let b = unified.as_bytes();
+    if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return format!("{}:\\", (b[0] as char).to_ascii_uppercase());
+    }
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let trimmed = unified.trim_end_matches('\\');
+        if trimmed.len() == 2 {
+            return format!("{trimmed}\\");
+        }
+        return trimmed.to_string();
+    }
+    if unified.starts_with(r"\\") {
+        let trimmed = unified.trim_end_matches('\\');
+        if trimmed.len() >= 3 {
+            return trimmed.to_string();
+        }
+    }
+    unified
+}
+
+fn is_windows_root_path(normalized: &str) -> bool {
+    let b = normalized.as_bytes();
+    if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        return true;
+    }
+    if let Some(rest) = normalized.strip_prefix(r"\\") {
+        let parts: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
+        return parts.len() <= 2;
+    }
+    false
+}
+
+/// 构造传给 `explorer.exe` 的原生命令行参数（避免 `Command::arg` 对 `/select,` 和含空格/逗号路径加错引号）
+pub fn build_explorer_raw_arg(normalized: &str, select_item: bool) -> String {
+    if !select_item || is_windows_root_path(normalized) {
+        format!("\"{normalized}\"")
+    } else {
+        format!("/select,\"{normalized}\"")
+    }
+}
+
+fn path_exists_cache_key(raw: &str) -> String {
+    #[cfg(windows)]
+    {
+        normalize_windows_explorer_path(raw)
+    }
+    #[cfg(not(windows))]
+    {
+        raw.trim().to_string()
+    }
+}
+
+fn check_normalized_exists(normalized: &str) -> bool {
+    let target = Path::new(normalized);
+    match fs::symlink_metadata(target) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => true,
+        Err(_) => target.exists(),
+    }
+}
+
+/// 实时检测给定字符串是否为本机系统路径且当前确实存在于磁盘（支持普通文件、目录、盘符根及目录联接/符号链接）
+pub fn system_path_exists(raw: &str) -> bool {
+    if !is_system_path(raw) {
+        return false;
+    }
+    let normalized = path_exists_cache_key(raw);
+    check_normalized_exists(&normalized)
+}
+
+struct PathExistsCache {
+    entries: HashMap<String, (bool, Instant)>,
+    pending_unc: HashSet<String>,
+}
+
+const PATH_EXISTS_CACHE_TTL: Duration = Duration::from_secs(3);
+const PATH_EXISTS_CACHE_MAX_ENTRIES: usize = 4096;
+
+fn path_exists_cache() -> &'static Mutex<PathExistsCache> {
+    static CACHE: OnceLock<Mutex<PathExistsCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(PathExistsCache {
+            entries: HashMap::new(),
+            pending_unc: HashSet::new(),
+        })
+    })
+}
+
+/// 带短 TTL 缓存的磁盘存在性检测（专供高频 60fps GUI 渲染判断路径是否可点击，避免每帧重复磁盘 I/O；
+/// Windows UNC 网络路径采用后台异步探测以免阻塞主界面线程）
+pub fn system_path_exists_cached(raw: &str) -> bool {
+    if !is_system_path(raw) {
+        return false;
+    }
+    let key = path_exists_cache_key(raw);
+    let now = Instant::now();
+
+    #[cfg(windows)]
+    let is_unc = key.starts_with(r"\\");
+    #[cfg(not(windows))]
+    let is_unc = false;
+
+    if let Ok(mut guard) = path_exists_cache().lock() {
+        if let Some(&(exists, checked_at)) = guard.entries.get(&key) {
+            if now.duration_since(checked_at) < PATH_EXISTS_CACHE_TTL {
+                return exists;
+            }
+            if is_unc {
+                if guard.pending_unc.insert(key.clone()) {
+                    let probe_key = key.clone();
+                    std::thread::spawn(move || {
+                        let ok = check_normalized_exists(&probe_key);
+                        if let Ok(mut g) = path_exists_cache().lock() {
+                            g.pending_unc.remove(&probe_key);
+                            g.entries.insert(probe_key, (ok, Instant::now()));
+                        }
+                    });
+                }
+                return exists;
+            }
+        } else if is_unc {
+            if guard.pending_unc.insert(key.clone()) {
+                let probe_key = key.clone();
+                std::thread::spawn(move || {
+                    let ok = check_normalized_exists(&probe_key);
+                    if let Ok(mut g) = path_exists_cache().lock() {
+                        g.pending_unc.remove(&probe_key);
+                        g.entries.insert(probe_key, (ok, Instant::now()));
+                    }
+                });
+            }
+            return false;
+        }
+    }
+
+    let exists = check_normalized_exists(&key);
+    if let Ok(mut guard) = path_exists_cache().lock() {
+        if guard.entries.len() >= PATH_EXISTS_CACHE_MAX_ENTRIES {
+            let cutoff = Instant::now();
+            guard
+                .entries
+                .retain(|_, (_, ts)| cutoff.duration_since(*ts) < PATH_EXISTS_CACHE_TTL);
+            if guard.entries.len() >= PATH_EXISTS_CACHE_MAX_ENTRIES {
+                guard.entries.clear();
+            }
+        }
+        guard.entries.insert(key, (exists, Instant::now()));
+    }
+    exists
+}
+
+/// 清空路径存在性缓存（在扫描、治理执行、暂存还原/销毁、标签页切换等磁盘状态变更后调用）
+pub fn invalidate_path_exists_cache() {
+    if let Ok(mut guard) = path_exists_cache().lock() {
+        guard.entries.clear();
+    }
+}
+
+/// 使单条路径的存在性缓存立即失效（例如点击时发现目标刚刚被外部删除）
+pub fn invalidate_path_exists_entry(raw: &str) {
+    if !is_system_path(raw) {
+        return;
+    }
+    let key = path_exists_cache_key(raw);
+    if let Ok(mut guard) = path_exists_cache().lock() {
+        guard.entries.remove(&key);
+    }
+}
+
+/// 在系统文件管理器中定位并打开指定系统路径（Windows 使用 `explorer.exe /select,"<path>"` 精准定位；若目标已不存在则拒绝打开并返回错误）
+pub fn reveal_in_explorer(raw: &str) -> Result<String, String> {
+    if !is_system_path(raw) {
+        return Err(format!("非本机系统路径，无法使用资源管理器打开：{raw}"));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        let normalized = normalize_windows_explorer_path(raw);
+        if !check_normalized_exists(&normalized) {
+            return Err(format!("路径已不存在，无法在资源管理器中定位：{normalized}"));
+        }
+
+        let arg = build_explorer_raw_arg(&normalized, true);
+        Command::new("explorer.exe")
+            .raw_arg(&arg)
+            .spawn()
+            .map_err(|e| format!("启动 explorer.exe 失败：{e}"))?;
+        Ok(format!("已在资源管理器中定位：{normalized}"))
+    }
+
+    #[cfg(not(windows))]
+    {
+        use std::process::Command;
+
+        let trimmed = raw.trim();
+        if !check_normalized_exists(trimmed) {
+            return Err(format!("路径已不存在，无法在文件管理器中定位：{trimmed}"));
+        }
+        let open_target = Path::new(trimmed);
+
+        #[cfg(target_os = "macos")]
+        {
+            Command::new("open")
+                .arg("-R")
+                .arg(open_target)
+                .spawn()
+                .map_err(|e| format!("打开 Finder 失败：{e}"))?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let dir = if open_target.is_dir() {
+                open_target
+            } else {
+                open_target.parent().unwrap_or(open_target)
+            };
+            Command::new("xdg-open")
+                .arg(dir)
+                .spawn()
+                .map_err(|e| format!("打开文件管理器失败：{e}"))?;
+        }
+        Ok(format!("已在文件管理器中定位：{}", open_target.display()))
+    }
+}
+
+/// 将 RFC3339 时间戳格式化为本机时区易读时间 (`YYYY-MM-DD HH:MM:SS`)
+pub fn format_rfc3339_local(raw: &str) -> String {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+        dt.with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    } else {
+        raw.chars().take(19).collect::<String>().replace('T', " ")
+    }
 }

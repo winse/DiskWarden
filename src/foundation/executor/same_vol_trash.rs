@@ -1,11 +1,22 @@
 use crate::foundation::audit_store::{AuditStore, TrashEntryRecord};
 use crate::foundation::executor::fast_purge::{fast_purge_path, remove_dir_if_empty};
-use crate::foundation::platform_fs::{is_reparse_point, volume_root};
+use crate::foundation::platform_fs::{format_bytes, is_reparse_point, volume_root};
 use crate::foundation::scanner::{compile_globset, scan_tree_aggregate};
+use crate::models::{AffectedPathDetail, DiffItem, DiffReport};
 use chrono::{Duration, Utc};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Default)]
+pub struct ExpiredTrashPurgeResult {
+    pub count: usize,
+    pub freed_bytes: u64,
+    pub details: Vec<AffectedPathDetail>,
+    pub errors: Vec<String>,
+    pub duration_seconds: f64,
+}
 
 pub const SAME_VOL_TRASH_DIR: &str = ".diskwarden-trash";
 
@@ -109,8 +120,139 @@ pub fn move_to_same_volume_trash(
     Ok(rec)
 }
 
-/// 1 秒原路撤销还原同盘暂存项
+/// 1 秒原路撤销还原同盘暂存项（并自动写入持久化审计记录）
 pub fn restore_from_same_volume_trash(
+    trash_id: &str,
+    audit: &AuditStore,
+) -> Result<TrashEntryRecord, String> {
+    restore_from_same_volume_trash_audited(trash_id, audit, "trash_restore").0
+}
+
+/// 1 秒原路撤销还原同盘暂存项，返回结果与持久化审计报告（成功/失败均留痕）
+pub fn restore_from_same_volume_trash_audited(
+    trash_id: &str,
+    audit: &AuditStore,
+    source: &str,
+) -> (Result<TrashEntryRecord, String>, DiffReport) {
+    let t0 = Instant::now();
+    let existing = audit.get_trash_entry(trash_id);
+    let res = restore_from_same_volume_trash_raw(trash_id, audit);
+    let dur = (t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+
+    let (item, summary, title, related_op) = match &res {
+        Ok(rec) => {
+            let msg = format!(
+                "已 1 秒无损原路撤销还原（暂存 ID: {}）：{} -> {}",
+                rec.id, rec.trash_path, rec.original_path
+            );
+            let it = DiffItem {
+                path: rec.original_path.clone(),
+                tool_id: "same_vol_trash".into(),
+                strategy: "restore_same_volume_trash".into(),
+                reversible: false,
+                status: "success".into(),
+                before_logical_bytes: 0,
+                before_disk_bytes: 0,
+                after_logical_bytes: rec.disk_bytes,
+                after_disk_bytes: rec.disk_bytes,
+                saved_disk_bytes: -(rec.disk_bytes as i64),
+                saved_percent: 0.0,
+                compression_ratio: 1.0,
+                duration_seconds: dur,
+                message: msg.clone(),
+                undone: false,
+                quarantine_path: Some(rec.trash_path.clone()),
+                relocate_target: None,
+                clear_children_only: false,
+                item_name: rec.name.clone(),
+                ring: rec.ring.clone(),
+                affected_paths: vec![AffectedPathDetail {
+                    path: rec.trash_path.clone(),
+                    outcome: "restored".into(),
+                    bytes: rec.disk_bytes,
+                    target_path: Some(rec.original_path.clone()),
+                    note: format!("暂存 ID: {} · 原路还原成功", rec.id),
+                }],
+            };
+            (
+                it,
+                format!("已原路还原 {}（{}）-> {}", rec.name, format_bytes(rec.disk_bytes), rec.original_path),
+                format!("同盘暂存 1 秒撤销还原 · {}", rec.name),
+                Some(rec.operation_id.clone()),
+            )
+        }
+        Err(err) => {
+            let (orig_p, trash_p, name, ring, bytes, rel) = match existing {
+                Some(ref e) => (
+                    e.original_path.clone(),
+                    Some(e.trash_path.clone()),
+                    e.name.clone(),
+                    e.ring.clone(),
+                    e.disk_bytes,
+                    Some(e.operation_id.clone()),
+                ),
+                None => (
+                    trash_id.to_string(),
+                    None,
+                    trash_id.to_string(),
+                    String::new(),
+                    0,
+                    None,
+                ),
+            };
+            let it = DiffItem {
+                path: orig_p.clone(),
+                tool_id: "same_vol_trash".into(),
+                strategy: "restore_same_volume_trash".into(),
+                reversible: false,
+                status: "failed".into(),
+                before_logical_bytes: bytes,
+                before_disk_bytes: bytes,
+                after_logical_bytes: bytes,
+                after_disk_bytes: bytes,
+                saved_disk_bytes: 0,
+                saved_percent: 0.0,
+                compression_ratio: 1.0,
+                duration_seconds: dur,
+                message: err.clone(),
+                undone: false,
+                quarantine_path: trash_p.clone(),
+                relocate_target: None,
+                clear_children_only: false,
+                item_name: name.clone(),
+                ring,
+                affected_paths: vec![AffectedPathDetail {
+                    path: trash_p.unwrap_or(orig_p),
+                    outcome: "failed".into(),
+                    bytes,
+                    target_path: existing.as_ref().map(|e| e.original_path.clone()),
+                    note: err.clone(),
+                }],
+            };
+            (
+                it,
+                format!("同盘暂存还原失败 ({trash_id})：{err}"),
+                format!("同盘暂存 1 秒撤销还原（失败） · {name}"),
+                rel,
+            )
+        }
+    };
+
+    let report = audit.record_event(
+        source,
+        "restore_same_volume_trash",
+        &title,
+        &summary,
+        false,
+        dur,
+        vec![item],
+        None,
+        related_op,
+    );
+    (res, report)
+}
+
+fn restore_from_same_volume_trash_raw(
     trash_id: &str,
     audit: &AuditStore,
 ) -> Result<TrashEntryRecord, String> {
@@ -154,8 +296,141 @@ pub fn restore_from_same_volume_trash(
     Ok(rec)
 }
 
-/// 永久销毁单条同盘暂存记录
+/// 永久销毁单条同盘暂存记录（并自动写入持久化审计记录）
 pub fn purge_same_volume_trash_entry(
+    trash_id: &str,
+    audit: &AuditStore,
+) -> Result<(TrashEntryRecord, u64), String> {
+    purge_same_volume_trash_entry_audited(trash_id, audit, "trash_purge").0
+}
+
+/// 永久销毁单条同盘暂存记录，返回结果与持久化审计报告（成功/失败均留痕）
+pub fn purge_same_volume_trash_entry_audited(
+    trash_id: &str,
+    audit: &AuditStore,
+    source: &str,
+) -> (Result<(TrashEntryRecord, u64), String>, DiffReport) {
+    let t0 = Instant::now();
+    let existing = audit.get_trash_entry(trash_id);
+    let res = purge_same_volume_trash_entry_raw(trash_id, audit);
+    let dur = (t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+
+    let (item, summary, title, related_op) = match &res {
+        Ok((rec, bytes)) => {
+            let msg = format!(
+                "已永久销毁暂存备份（ID: {}，原路径: {}），释放 {}",
+                rec.id,
+                rec.original_path,
+                format_bytes(*bytes)
+            );
+            let it = DiffItem {
+                path: rec.original_path.clone(),
+                tool_id: "same_vol_trash".into(),
+                strategy: "purge_same_volume_trash".into(),
+                reversible: false,
+                status: "success".into(),
+                before_logical_bytes: *bytes,
+                before_disk_bytes: *bytes,
+                after_logical_bytes: 0,
+                after_disk_bytes: 0,
+                saved_disk_bytes: *bytes as i64,
+                saved_percent: if *bytes > 0 { 100.0 } else { 0.0 },
+                compression_ratio: 1.0,
+                duration_seconds: dur,
+                message: msg.clone(),
+                undone: false,
+                quarantine_path: Some(rec.trash_path.clone()),
+                relocate_target: None,
+                clear_children_only: false,
+                item_name: rec.name.clone(),
+                ring: rec.ring.clone(),
+                affected_paths: vec![AffectedPathDetail {
+                    path: rec.trash_path.clone(),
+                    outcome: "purged".into(),
+                    bytes: *bytes,
+                    target_path: None,
+                    note: format!("原路径: {} · 暂存 ID: {}", rec.original_path, rec.id),
+                }],
+            };
+            (
+                it,
+                format!("已永久销毁暂存项 {}（释放 {}）", rec.name, format_bytes(*bytes)),
+                format!("永久销毁同盘暂存备份 · {}", rec.name),
+                Some(rec.operation_id.clone()),
+            )
+        }
+        Err(err) => {
+            let (orig_p, trash_p, name, ring, bytes, rel) = match existing {
+                Some(ref e) => (
+                    e.original_path.clone(),
+                    Some(e.trash_path.clone()),
+                    e.name.clone(),
+                    e.ring.clone(),
+                    e.disk_bytes,
+                    Some(e.operation_id.clone()),
+                ),
+                None => (
+                    trash_id.to_string(),
+                    None,
+                    trash_id.to_string(),
+                    String::new(),
+                    0,
+                    None,
+                ),
+            };
+            let it = DiffItem {
+                path: orig_p.clone(),
+                tool_id: "same_vol_trash".into(),
+                strategy: "purge_same_volume_trash".into(),
+                reversible: false,
+                status: "failed".into(),
+                before_logical_bytes: bytes,
+                before_disk_bytes: bytes,
+                after_logical_bytes: bytes,
+                after_disk_bytes: bytes,
+                saved_disk_bytes: 0,
+                saved_percent: 0.0,
+                compression_ratio: 1.0,
+                duration_seconds: dur,
+                message: err.clone(),
+                undone: false,
+                quarantine_path: trash_p.clone(),
+                relocate_target: None,
+                clear_children_only: false,
+                item_name: name.clone(),
+                ring,
+                affected_paths: vec![AffectedPathDetail {
+                    path: trash_p.unwrap_or(orig_p),
+                    outcome: "failed".into(),
+                    bytes,
+                    target_path: None,
+                    note: err.clone(),
+                }],
+            };
+            (
+                it,
+                format!("永久销毁暂存项失败 ({trash_id})：{err}"),
+                format!("永久销毁同盘暂存备份（失败） · {name}"),
+                rel,
+            )
+        }
+    };
+
+    let report = audit.record_event(
+        source,
+        "purge_same_volume_trash",
+        &title,
+        &summary,
+        false,
+        dur,
+        vec![item],
+        None,
+        related_op,
+    );
+    (res, report)
+}
+
+fn purge_same_volume_trash_entry_raw(
     trash_id: &str,
     audit: &AuditStore,
 ) -> Result<(TrashEntryRecord, u64), String> {
@@ -181,25 +456,176 @@ pub fn purge_same_volume_trash_entry(
     Ok((rec, bytes))
 }
 
-/// 后台到期自动清空超过后悔期（默认 48h）的暂存项
-pub fn purge_expired_trash(audit: &AuditStore, dry_run: bool) -> (usize, u64, Vec<String>) {
+/// 底层批量清理到期暂存项（返回逐条明细，不单独写审计报告，供守护引擎合并落库或外层统一落库）
+pub fn purge_expired_trash_detailed(audit: &AuditStore, dry_run: bool) -> ExpiredTrashPurgeResult {
+    let t0 = Instant::now();
     let expired = audit.list_expired_staged_trash(Utc::now());
-    let mut count = 0usize;
-    let mut freed = 0u64;
-    let mut errors = Vec::new();
+    let mut out = ExpiredTrashPurgeResult::default();
     for entry in expired {
         if dry_run {
-            count += 1;
-            freed += entry.disk_bytes;
+            out.count += 1;
+            out.freed_bytes += entry.disk_bytes;
+            out.details.push(AffectedPathDetail {
+                path: entry.trash_path.clone(),
+                outcome: "dry_run".into(),
+                bytes: entry.disk_bytes,
+                target_path: None,
+                note: format!("原路径: {} · 已到期 (暂存 ID: {})", entry.original_path, entry.id),
+            });
             continue;
         }
-        match purge_same_volume_trash_entry(&entry.id, audit) {
-            Ok((_, b)) => {
-                count += 1;
-                freed += b;
+        match purge_same_volume_trash_entry_raw(&entry.id, audit) {
+            Ok((rec, b)) => {
+                out.count += 1;
+                out.freed_bytes += b;
+                out.details.push(AffectedPathDetail {
+                    path: rec.trash_path,
+                    outcome: "purged".into(),
+                    bytes: b,
+                    target_path: None,
+                    note: format!("原路径: {} · 到期自动销毁 (暂存 ID: {})", rec.original_path, rec.id),
+                });
             }
-            Err(e) => errors.push(e),
+            Err(e) => {
+                out.errors.push(e.clone());
+                out.details.push(AffectedPathDetail {
+                    path: entry.trash_path,
+                    outcome: "failed".into(),
+                    bytes: entry.disk_bytes,
+                    target_path: None,
+                    note: format!("原路径: {} · 销毁失败: {e}", entry.original_path),
+                });
+            }
         }
     }
-    (count, freed, errors)
+    out.duration_seconds = (t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+    out
+}
+
+/// 构造到期暂存清理的单个汇总 DiffItem（供外层审计报告或守护引擎复用）
+pub fn build_expired_trash_diff_item(
+    res: &ExpiredTrashPurgeResult,
+    dry_run: bool,
+) -> Option<DiffItem> {
+    if res.details.is_empty() {
+        return None;
+    }
+    let failed_cnt = res.details.iter().filter(|d| d.outcome == "failed").count();
+    let total_before: u64 = res.details.iter().map(|d| d.bytes).sum();
+    let after_bytes = if dry_run {
+        total_before.saturating_sub(res.freed_bytes)
+    } else {
+        total_before.saturating_sub(res.freed_bytes)
+    };
+    let status = if dry_run {
+        "dry_run"
+    } else if res.count == 0 && failed_cnt > 0 {
+        "failed"
+    } else {
+        "success"
+    };
+    let message = if dry_run {
+        format!(
+            "演练模式：将清理 {} 项已到期暂存备份（预计释放 {}）",
+            res.count,
+            format_bytes(res.freed_bytes)
+        )
+    } else if failed_cnt > 0 {
+        format!(
+            "已销毁 {} 项到期暂存备份（释放 {}），{} 项失败：{}",
+            res.count,
+            format_bytes(res.freed_bytes),
+            failed_cnt,
+            res.errors.iter().take(2).cloned().collect::<Vec<_>>().join("; ")
+        )
+    } else {
+        format!(
+            "已销毁 {} 项超过后悔期的同盘暂存备份，释放 {}",
+            res.count,
+            format_bytes(res.freed_bytes)
+        )
+    };
+    Some(DiffItem {
+        path: ".diskwarden-trash (已到期暂存备份)".into(),
+        tool_id: "same_vol_trash".into(),
+        strategy: "purge_expired_trash".into(),
+        reversible: false,
+        status: status.into(),
+        before_logical_bytes: total_before,
+        before_disk_bytes: total_before,
+        after_logical_bytes: after_bytes,
+        after_disk_bytes: after_bytes,
+        saved_disk_bytes: res.freed_bytes as i64,
+        saved_percent: if total_before > 0 {
+            ((res.freed_bytes as f64 / total_before as f64) * 10000.0).round() / 100.0
+        } else {
+            0.0
+        },
+        compression_ratio: 1.0,
+        duration_seconds: res.duration_seconds,
+        message,
+        undone: false,
+        quarantine_path: None,
+        relocate_target: None,
+        clear_children_only: false,
+        item_name: format!("到期同盘暂存备份清理（{} 项）", res.details.len()),
+        ring: String::new(),
+        affected_paths: res.details.clone(),
+    })
+}
+
+/// 批量清理到期暂存项并写入一条完整审计记录（即使 0 项到期也留痕）
+pub fn purge_expired_trash_audited(
+    audit: &AuditStore,
+    dry_run: bool,
+    source: &str,
+) -> (ExpiredTrashPurgeResult, DiffReport) {
+    let res = purge_expired_trash_detailed(audit, dry_run);
+    let items: Vec<DiffItem> = build_expired_trash_diff_item(&res, dry_run)
+        .into_iter()
+        .collect();
+    let summary = if res.details.is_empty() {
+        format!(
+            "{}当前没有超过后悔期的同盘暂存备份项（0 项）",
+            if dry_run { "[演练] " } else { "" }
+        )
+    } else if !res.errors.is_empty() {
+        format!(
+            "{}已清理 {} 项到期暂存备份，释放 {}（{} 项失败）",
+            if dry_run { "[演练] " } else { "" },
+            res.count,
+            format_bytes(res.freed_bytes),
+            res.errors.len()
+        )
+    } else {
+        format!(
+            "{}已清理 {} 项到期暂存备份，释放 {}",
+            if dry_run { "[演练] " } else { "" },
+            res.count,
+            format_bytes(res.freed_bytes)
+        )
+    };
+    let title = if dry_run {
+        "清理全部到期暂存备份 (演练)"
+    } else {
+        "清理全部到期暂存备份"
+    };
+    let report = audit.record_event(
+        source,
+        "purge_expired_trash",
+        title,
+        &summary,
+        dry_run,
+        res.duration_seconds,
+        items,
+        None,
+        None,
+    );
+    (res, report)
+}
+
+/// 后台或手动清空超过后悔期（默认 48h）的暂存项（并持久化记录）
+pub fn purge_expired_trash(audit: &AuditStore, dry_run: bool) -> (usize, u64, Vec<String>) {
+    let (res, _) = purge_expired_trash_audited(audit, dry_run, "trash_purge_expired");
+    (res.count, res.freed_bytes, res.errors)
 }

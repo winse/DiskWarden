@@ -20,7 +20,7 @@ pub fn run_ntfs_compress(
         clear_children_only: false,
         estimated_bytes: None,
     };
-    opt.execute(&[target], dry_run, skip_preflight)
+    opt.execute_with_meta(&[target], dry_run, skip_preflight, false, "", "", "", None)
         .map_err(|e| e.to_string())
 }
 
@@ -40,6 +40,6 @@ pub fn run_sqlite_vacuum(
         clear_children_only: false,
         estimated_bytes: None,
     };
-    opt.execute(&[target], dry_run, skip_preflight)
+    opt.execute_with_meta(&[target], dry_run, skip_preflight, false, "", "", "", None)
         .map_err(|e| e.to_string())
 }

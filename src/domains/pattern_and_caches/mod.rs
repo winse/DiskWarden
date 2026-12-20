@@ -153,7 +153,7 @@ impl CleanupDomainProvider for PatternAndCachesDomain {
                         thermal: ThermalTier::from_age_hours(
                             (now - latest_mt).max(0.0) / 3600.0,
                             rules.warm_hours,
-                            rules.stale_days_l1,
+                            rules.stale_days,
                         ),
                         initial_tier: tier,
                         effective_tier: tier,
@@ -243,7 +243,7 @@ impl CleanupDomainProvider for PatternAndCachesDomain {
                         thermal: ThermalTier::from_age_hours(
                             file_age_hours,
                             rules.warm_hours,
-                            rules.stale_days_l1,
+                            rules.stale_days,
                         ),
                         initial_tier: tier,
                         effective_tier: tier,
@@ -307,7 +307,7 @@ impl CleanupDomainProvider for PatternAndCachesDomain {
                         thermal: ThermalTier::from_age_hours(
                             age_h,
                             rules.warm_hours,
-                            rules.stale_days_l1,
+                            rules.stale_days,
                         ),
                         initial_tier: RestoreCostTier::L2,
                         effective_tier: RestoreCostTier::L2,
@@ -420,7 +420,7 @@ fn scan_temp_rule(
         thermal: ThermalTier::from_age_hours(
             (now - latest_mt).max(0.0) / 3600.0,
             rules.warm_hours,
-            rules.stale_days_l1,
+            rules.stale_days,
         ),
         initial_tier: tier,
         effective_tier: tier,
@@ -557,7 +557,7 @@ fn scan_custom_rule(
         thermal: ThermalTier::from_age_hours(
             (now - latest).max(0.0) / 3600.0,
             rules.warm_hours,
-            rules.stale_days_l1,
+            rules.stale_days,
         ),
         initial_tier: tier,
         effective_tier: tier,

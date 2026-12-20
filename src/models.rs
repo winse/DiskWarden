@@ -150,6 +150,20 @@ pub struct PreflightReport {
     pub targets: Vec<OptimizationTarget>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct AffectedPathDetail {
+    pub path: String,
+    /// "deleted" | "trashed" | "restored" | "purged" | "kept" | "deduplicated" | "skipped" | "failed" | "updated" | "dry_run"
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub target_path: Option<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DiffItem {
     pub path: String,
@@ -175,6 +189,15 @@ pub struct DiffItem {
     pub relocate_target: Option<String>,
     #[serde(default)]
     pub clear_children_only: bool,
+    /// 人类可读的资产/操作对象名称（如 "Flutter/Dart 临时目录"、"Gradle 全局依赖缓存"）
+    #[serde(default)]
+    pub item_name: String,
+    /// 所属五环编码（agent_state / agent_sprawl / pattern_and_caches / model_hub / container_vhdx，空表示系统/通用）
+    #[serde(default)]
+    pub ring: String,
+    /// 涉及的具体子路径、文件、保留项或目标映射明细（确保每次批量/裁剪/暂存操作可追溯到具体路径）
+    #[serde(default)]
+    pub affected_paths: Vec<AffectedPathDetail>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -191,6 +214,264 @@ pub struct DiffReport {
     pub total_duration_seconds: f64,
     #[serde(default)]
     pub items: Vec<DiffItem>,
+    /// 操作来源标识（gui_manual / guardian_auto_low_watermark / guardian_auto_scheduled / guardian_manual / trash_restore / trash_purge / trash_purge_expired / undo_operation / purge_quarantine / orphan_reap / mcp / cli / config_change / archive）
+    #[serde(default)]
+    pub source: String,
+    /// 触发原因或调用入口（如 low_watermark / scheduled / manual / mcp:reclaim_completed_scratch）
+    #[serde(default)]
+    pub trigger_reason: String,
+    /// 人类可读的操作标题
+    #[serde(default)]
+    pub title: String,
+    /// 完整操作摘要（与底部状态横幅 / 守护审计日志保持一致）
+    #[serde(default)]
+    pub summary: String,
+    /// 关联的守护巡检记录 ID（若本次操作由应用内守护发起）
+    #[serde(default)]
+    pub guardian_run_id: Option<String>,
+    /// 关联的前置操作 ID（如撤销回滚、清空隔离副本、同盘暂存还原/销毁时指向源操作批次）
+    #[serde(default)]
+    pub related_operation_id: Option<String>,
+}
+
+impl DiffReport {
+    /// 推断兼容历史旧记录的操作来源代码
+    pub fn effective_source(&self) -> &str {
+        if !self.source.is_empty() {
+            return &self.source;
+        }
+        if self.guardian_run_id.is_some() {
+            return match self.trigger_reason.as_str() {
+                "low_watermark" => "guardian_auto_low_watermark",
+                "scheduled" => "guardian_auto_scheduled",
+                _ => "guardian_manual",
+            };
+        }
+        if let Some(first) = self.items.first() {
+            match first.strategy.as_str() {
+                "restore_same_volume_trash" => return "trash_restore",
+                "purge_same_volume_trash" => return "trash_purge",
+                "purge_expired_trash" => return "trash_purge_expired",
+                "ntfs_decompress" | "restore_quarantine" | "restore_junction" => {
+                    return "undo_operation"
+                }
+                "purge_quarantine" => return "purge_quarantine",
+                "reap_orphan_process" => return "orphan_reap",
+                "enable_wsl_sparse_vhd"
+                | "install_ai_skill"
+                | "save_guardian_config"
+                | "save_rules_config"
+                | "export_builtin_rules" => return "config_change",
+                "archive_sync" | "archive_export" => return "archive",
+                _ => {}
+            }
+            if first.tool_id == "mcp_reclaim" {
+                return "mcp";
+            }
+        }
+        if self.operation_id.starts_with("v3_") {
+            "gui_manual"
+        } else {
+            "governance_batch"
+        }
+    }
+
+    pub fn effective_source_label(&self) -> &'static str {
+        match self.effective_source() {
+            "guardian_auto_low_watermark" => "低水位自动守护",
+            "guardian_auto_scheduled" => "定时自动守护",
+            "guardian_manual" => "手动守护巡检",
+            "gui_manual" => "五环手动治理",
+            "trash_restore" => "暂存 1 秒还原",
+            "trash_purge" => "暂存永久销毁",
+            "trash_purge_expired" => "到期暂存清理",
+            "undo_operation" => "一键撤销回滚",
+            "purge_quarantine" => "清空隔离副本",
+            "orphan_reap" => "解锁僵尸进程",
+            "mcp" => "MCP AI 协同",
+            "cli" => "CLI 命令执行",
+            "config_change" => "配置与规则变更",
+            "archive" => "会话归档操作",
+            _ => "磁盘治理执行",
+        }
+    }
+
+    /// 历史记录大类（用于审计页快捷筛选）
+    /// 返回: "governance" | "guardian" | "trash_undo" | "system"
+    pub fn effective_category(&self) -> &'static str {
+        match self.effective_source() {
+            "guardian_auto_low_watermark" | "guardian_auto_scheduled" | "guardian_manual" => {
+                "guardian"
+            }
+            "trash_restore"
+            | "trash_purge"
+            | "trash_purge_expired"
+            | "undo_operation"
+            | "purge_quarantine" => "trash_undo",
+            "orphan_reap" | "config_change" | "archive" => "system",
+            _ => "governance",
+        }
+    }
+
+    pub fn effective_title(&self) -> String {
+        if !self.title.is_empty() {
+            return self.title.clone();
+        }
+        let base = self.effective_source_label();
+        if self.dry_run {
+            format!("{base} (Dry-Run 演练)")
+        } else {
+            base.to_string()
+        }
+    }
+
+    pub fn counts(&self) -> (usize, usize, usize, usize) {
+        let mut ok = 0usize;
+        let mut skipped = 0usize;
+        let mut failed = 0usize;
+        let mut dry = 0usize;
+        for it in &self.items {
+            match it.status.as_str() {
+                "success" => ok += 1,
+                "skipped" => skipped += 1,
+                "failed" => failed += 1,
+                "dry_run" => dry += 1,
+                _ => {}
+            }
+        }
+        (ok, skipped, failed, dry)
+    }
+
+    pub fn effective_summary(&self) -> String {
+        if !self.summary.is_empty() {
+            return self.summary.clone();
+        }
+        let (ok, skipped, failed, dry) = self.counts();
+        let saved = crate::platform_fs::format_bytes_signed(self.total_saved_disk_bytes);
+        if self.dry_run {
+            format!(
+                "演练 {} 项（预计空间变化 {}，耗时 {:.2}s）",
+                dry.max(self.items.len()),
+                saved,
+                self.total_duration_seconds
+            )
+        } else if self.items.is_empty() {
+            format!("已完成（无目标项变更，耗时 {:.2}s）", self.total_duration_seconds)
+        } else {
+            let mut parts = vec![format!("成功 {ok} 项")];
+            if skipped > 0 {
+                parts.push(format!("跳过 {skipped} 项"));
+            }
+            if failed > 0 {
+                parts.push(format!("失败 {failed} 项"));
+            }
+            format!(
+                "{} · 空间变化 {} · 耗时 {:.2}s",
+                parts.join(" / "),
+                saved,
+                self.total_duration_seconds
+            )
+        }
+    }
+
+    pub fn render_markdown(&self) -> String {
+        use crate::platform_fs::{format_bytes, format_bytes_signed};
+        let mut md = String::new();
+        md.push_str(&format!("# DiskWarden 操作审计详情：{}\n\n", self.effective_title()));
+        md.push_str(&format!("- **操作 ID**: `{}`\n", self.operation_id));
+        md.push_str(&format!("- **时间 (UTC)**: `{}`\n", self.created_at));
+        md.push_str(&format!("- **来源**: `{}` ({})\n", self.effective_source(), self.effective_source_label()));
+        if !self.trigger_reason.is_empty() {
+            md.push_str(&format!("- **触发原因**: `{}`\n", self.trigger_reason));
+        }
+        md.push_str(&format!("- **模式**: {}\n", if self.dry_run { "Dry-Run 演练（未修改真实磁盘）" } else { "正式执行" }));
+        if let Some(gid) = &self.guardian_run_id {
+            md.push_str(&format!("- **关联守护巡检 ID**: `{gid}`\n"));
+        }
+        if let Some(rid) = &self.related_operation_id {
+            md.push_str(&format!("- **关联原操作 ID**: `{rid}`\n"));
+        }
+        md.push_str(&format!(
+            "- **空间变化**: {} -> {}（净释放 {}，耗时 {:.2}s）\n",
+            format_bytes(self.total_before_disk_bytes),
+            format_bytes(self.total_after_disk_bytes),
+            format_bytes_signed(self.total_saved_disk_bytes),
+            self.total_duration_seconds
+        ));
+        md.push_str(&format!("- **摘要**: {}\n\n", self.effective_summary()));
+
+        if self.items.is_empty() {
+            md.push_str("_本次操作无单项磁盘路径变更明细。_\n");
+            return md;
+        }
+
+        md.push_str(&format!("## 操作明细（共 {} 项）\n\n", self.items.len()));
+        for (i, it) in self.items.iter().enumerate() {
+            let name = if !it.item_name.is_empty() {
+                it.item_name.as_str()
+            } else if !it.tool_id.is_empty() {
+                it.tool_id.as_str()
+            } else {
+                it.path.as_str()
+            };
+            md.push_str(&format!(
+                "### {}. {} [{} · {}]\n",
+                i + 1,
+                name,
+                it.strategy,
+                if it.undone { "已撤销" } else { it.status.as_str() }
+            ));
+            md.push_str(&format!("- **路径**: `{}`\n", it.path));
+            if !it.ring.is_empty() {
+                md.push_str(&format!("- **所属环**: `{}`\n", it.ring));
+            }
+            if !it.tool_id.is_empty() {
+                md.push_str(&format!("- **规则/提供器**: `{}`\n", it.tool_id));
+            }
+            md.push_str(&format!(
+                "- **体积变化**: {} -> {}（释放 {}，耗时 {:.3}s）\n",
+                format_bytes(it.before_disk_bytes),
+                format_bytes(it.after_disk_bytes),
+                format_bytes_signed(it.saved_disk_bytes),
+                it.duration_seconds
+            ));
+            if let Some(q) = &it.quarantine_path {
+                md.push_str(&format!("- **暂存/隔离位置**: `{q}`\n"));
+            }
+            if let Some(r) = &it.relocate_target {
+                md.push_str(&format!("- **迁移目标位置**: `{r}`\n"));
+            }
+            if !it.message.is_empty() {
+                md.push_str(&format!("- **执行说明**: {}\n", it.message));
+            }
+            if !it.affected_paths.is_empty() {
+                md.push_str(&format!("- **具体路径明细（{} 项）**:\n", it.affected_paths.len()));
+                for ap in &it.affected_paths {
+                    let sz = if ap.bytes > 0 {
+                        format!(" ({})", format_bytes(ap.bytes))
+                    } else {
+                        String::new()
+                    };
+                    let tgt = ap
+                        .target_path
+                        .as_deref()
+                        .map(|t| format!(" -> `{t}`"))
+                        .unwrap_or_default();
+                    let note = if ap.note.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {}", ap.note)
+                    };
+                    md.push_str(&format!(
+                        "  - `[{}]` `{}`{}{}{}\n",
+                        ap.outcome, ap.path, sz, tgt, note
+                    ));
+                }
+            }
+            md.push('\n');
+        }
+        md
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

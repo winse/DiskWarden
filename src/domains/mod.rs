@@ -35,7 +35,7 @@ pub trait CleanupDomainProvider: Send + Sync {
     ) -> Vec<GovernanceNode>;
 }
 
-/// 五环编排注册中心：并发调度所有启用的治理环，汇总水位、四级恢复成本统计与全景报告
+/// 五环编排注册中心：并发调度所有启用的治理环，汇总水位、三级恢复成本统计与全景报告
 pub struct RingRegistry {
     providers: Vec<Box<dyn CleanupDomainProvider>>,
 }
@@ -182,7 +182,6 @@ fn build_full_report(
     let total_disk_bytes: u64 = summaries.iter().map(|s| s.total_disk_bytes).sum();
     let total_reclaimable_bytes: u64 = summaries.iter().map(|s| s.total_reclaimable_bytes).sum();
     let total_l0_reclaimable_bytes: u64 = summaries.iter().map(|s| s.l0_bytes).sum();
-    let total_l1_reclaimable_bytes: u64 = summaries.iter().map(|s| s.l1_bytes).sum();
     let total_l2_reclaimable_bytes: u64 = summaries.iter().map(|s| s.l2_bytes).sum();
     let total_l3_protected_bytes: u64 = summaries.iter().map(|s| s.l3_bytes).sum();
 
@@ -198,7 +197,6 @@ fn build_full_report(
         total_disk_bytes,
         total_reclaimable_bytes,
         total_l0_reclaimable_bytes,
-        total_l1_reclaimable_bytes,
         total_l2_reclaimable_bytes,
         total_l3_protected_bytes,
         discovered_workspace_roots: env_info
@@ -228,7 +226,7 @@ fn summarize_ring(ring: RingKind, nodes: &[GovernanceNode]) -> RingSummary {
     sum
 }
 
-/// 精确按四级恢复成本统计可释放/保护字节（若工具根节点为 L3 但子节点含 L0/L1，下钻统计子节点）
+/// 精确按三级恢复成本统计可释放/保护字节（若工具根节点为 L3 但子节点含 L0/L2，下钻统计子节点）
 fn accumulate_tier_bytes(node: &GovernanceNode, sum: &mut RingSummary) {
     if !node.children.is_empty() && node.ring == RingKind::AgentState {
         let mut accounted_child_reclaim = 0u64;
@@ -236,10 +234,6 @@ fn accumulate_tier_bytes(node: &GovernanceNode, sum: &mut RingSummary) {
             match c.effective_tier {
                 RestoreCostTier::L0 => {
                     sum.l0_bytes += c.reclaimable_bytes;
-                    accounted_child_reclaim += c.reclaimable_bytes;
-                }
-                RestoreCostTier::L1 => {
-                    sum.l1_bytes += c.reclaimable_bytes;
                     accounted_child_reclaim += c.reclaimable_bytes;
                 }
                 RestoreCostTier::L2 => {
@@ -255,7 +249,6 @@ fn accumulate_tier_bytes(node: &GovernanceNode, sum: &mut RingSummary) {
 
     match node.effective_tier {
         RestoreCostTier::L0 => sum.l0_bytes += node.reclaimable_bytes,
-        RestoreCostTier::L1 => sum.l1_bytes += node.reclaimable_bytes,
         RestoreCostTier::L2 => sum.l2_bytes += node.reclaimable_bytes,
         RestoreCostTier::L3 => sum.l3_bytes += node.disk_bytes,
     }

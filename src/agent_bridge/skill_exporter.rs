@@ -45,7 +45,7 @@ When running multi-round builds, smoke tests, Git worktrees, browser automation,
 
 ## 2. Register a Scratch Lease (`.diskwarden.toml`)
 - Whenever creating a temporary experiment directory or Git worktree, call MCP tool `register_scratch_lease` (or run `"{exe_str}" lease register --path <dir> --owner <agent> --purpose "<desc>" --ttl-hours 24 --keep "report.md" --keep "dist/*.zip"`).
-- Active leases are strictly protected as **L3** until expiry; after expiry they automatically downgrade to **L1** (same-volume trash with 48h undo window) while preserving every `keep_globs` deliverable.
+- Active leases are strictly protected as **L3** until expiry; after expiry they downgrade to **Manual (L2)** with a recommendation to stage into same-volume backup trash (48h undo window) while preserving every `keep_globs` deliverable.
 - To permanently protect an irreplaceable directory, create a `.diskwardenkeep` marker (or run `"{exe_str}" lease keep --path <dir>`).
 
 ## 3. Reclaim Completed Scratch Safely (Never Blind `rm -rf`)
@@ -53,7 +53,7 @@ When running multi-round builds, smoke tests, Git worktrees, browser automation,
 - DiskWarden enforces process/handle locks, Docker Bind-Mount protection, Git dirty-worktree checks, cross-script references, and writes full audit logs to `operations.db`.
 
 ## 4. Diagnose Bloat On Demand
-- Call MCP tool `inspect_reclaimable_bloat` (or run `"{exe_str}" scan --rings all --json`) to inspect five-ring storage usage (`agent_state`, `agent_sprawl`, `pattern_and_caches`, `model_hub`, `container_vhdx`) broken down by Restore-Cost Tier (`L0` / `L1` / `L2` / `L3`).
+- Call MCP tool `inspect_reclaimable_bloat` (or run `"{exe_str}" scan --rings all --json`) to inspect five-ring storage usage (`agent_state`, `agent_sprawl`, `pattern_and_caches`, `model_hub`, `container_vhdx`) broken down by Restore-Cost Tier (`L0` auto-purge / `L2` manual / `L3` protected).
 "#
     )
 }

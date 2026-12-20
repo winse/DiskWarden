@@ -1,3 +1,4 @@
+pub mod action_guide;
 pub mod audit_store;
 pub mod discovery;
 pub mod executor;

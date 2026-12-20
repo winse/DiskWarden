@@ -1,6 +1,6 @@
-# DiskWarden v3.0（磁盘守望者）— AI 时代的五环磁盘守护工具
+# DiskWarden v3.1（磁盘守望者）— AI 时代的五环磁盘守护工具
 
-**单文件纯绿色便携 Rust 原生程序 (`diskwarden.exe`) · 零外部运行时 · 零注册表自启污染 · 五环全景治理 · L0–L3 恢复成本四级自治 · 五维路径风控 · 内置 `stdio` MCP Server & Skill 导出器。**
+**单文件纯绿色便携 Rust 原生程序 (`diskwarden.exe`) · 零外部运行时 · 零注册表自启污染 · 五环全景治理 · 自动直清 / 手动处理 / 核心保护三级自治 · 五维路径风控 · 内置 `stdio` MCP Server & Skill 导出器。**
 
 > 项目原名 `AgentVault`（v2 聚焦 AI 对话归档与客户端存储优化）；自 v3.0 起正式演进并更名为 **DiskWarden（磁盘守望者）**，全面纳管 AI 研发时代的五环磁盘黑洞。
 
@@ -15,11 +15,12 @@
 - **第四环 · 本地大模型与多模态权重中心（`model_hub`）**：Ollama 孤儿/残片 blob 交叉核对、HuggingFace `.incomplete` 残片与非 `main` 历史快照裁剪、跨工具大权重三段 BLAKE3 极速查重 + 同盘 NTFS 硬链接去重 / 冷模型跨盘透明 Junction。
 - **第五环 · 容器与虚拟磁盘黑洞（`container_vhdx`）**：Docker `system df` 空间透视、只读注册表 `Lxss` 跨全盘定位 WSL2 / Docker `.vhdx` 空洞诊断、`.wslconfig` `sparseVhd=true` 一键开启与按需单次 UAC 提权紧缩（`Optimize-VHD` / `diskpart`）。
 
-### 2. 恢复成本四级自治矩阵（L0 / L1 / L2 / L3）与五维路径风控
-- **L0（零恢复成本）**：过冷却且无锁的孤儿临时文件、旧构建哈希、下载残片 -> 允许应用内守护自动 `fast_purge` / `retain_latest_n`。
-- **L1（低恢复成本）**：过期沙盒、干净已合并 Worktree -> 自动 `same_volume_trash` 毫秒级移入同盘 `.diskwarden-trash`（默认保留 48h 后悔期，支持 1 秒原路撤销还原）。
-- **L2（中/高重建成本）**：全局包缓存、闲置工程构建产物、Docker 缓存、`.vhdx` -> 绝不自动动刀，仅低水位预警与手动执行。
-- **L3（不可再生资产与活锁）**：核心对话库、正式模型权重、`.diskwardenkeep`、有效 `.diskwarden.toml` 租约、任何命中活锁目录 -> 永久保护禁删。
+### 2. 恢复成本三级自治矩阵（自动直清 / 手动处理 / 核心保护）与五维路径风控
+- **自动直清（`L0` 零恢复成本）**：过冷却且无锁的孤儿临时文件、旧构建哈希、下载残片 -> 允许应用内守护自动 `fast_purge` / `retain_latest_n`。
+- **手动处理（`L2` 含建议暂存备份项与重建缓存）**：绝不自动动刀，全部交由人工确认后处理。
+  - 原过期沙盒、干净已合并 Worktree、Cursor 僵尸工作区、Ollama 孤儿权重、HuggingFace 旧快照等低成本项归入手动处理，并**推荐先采用「同盘暂存备份 (48h 可撤销)」作为备份**（毫秒级移入同盘 `.diskwarden-trash`，支持 1 秒原路撤销还原）。
+  - 全局包缓存、闲置工程构建产物、Docker 缓存、`.vhdx` 同样在手动处理下，配套分步实施指南与可复制命令。
+- **核心保护（`L3` 不可再生资产与活锁）**：核心对话库、正式模型权重、`.diskwardenkeep`、有效 `.diskwarden.toml` 租约、任何命中活锁目录 -> 永久保护禁删。
 - **五维 `SafetyGuard`**：`sysinfo` 路径级命令行/CWD 锁 + Win32 `Rstrtmgr.dll` 文件句柄锁 + 僵尸孤儿进程识别（仅人工二次确认可收割）+ Docker Bind-Mount 容器锁 + Git 脏工作树锁 + 跨脚本引用图。
 
 ### 3. AI-Native 双向协同桥（MCP + Skill + 租约协议）
@@ -41,7 +42,7 @@ cargo build --release
 
 ## 桌面工作台与 CLI 用法
 
-- **原生暗色桌面端**：直接双击 `target\release\diskwarden.exe` 启动（内置顶部多盘水位灯带、五环交互占比条、四级过滤与一键选择、应用内守护/规则/Skill 中心、同盘暂存回收站、归档阅读器）。
+- **原生暗色桌面端**：直接双击 `target\release\diskwarden.exe` 启动（内置顶部多盘水位灯带、五环交互占比条、三级过滤与一键选择、建议实施步骤弹窗、应用内守护/规则/Skill 中心、独立操作审计日志与暂存备份站、归档阅读器）。
 - **命令行**（同一个 `diskwarden.exe`）：
 
 ```powershell
@@ -61,7 +62,7 @@ cargo build --release
 .\target\release\diskwarden.exe lease register --path "H:\run\exp-01" --owner codex --purpose "smoke" --ttl-hours 24 --keep "report.md"
 .\target\release\diskwarden.exe lease keep --path "H:\Foundry-Demos"
 
-# 同盘暂存回收站管理（.diskwarden-trash）
+# 同盘暂存备份站管理（.diskwarden-trash）
 .\target\release\diskwarden.exe trash list
 .\target\release\diskwarden.exe trash restore <trash_id>
 

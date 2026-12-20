@@ -1,6 +1,6 @@
 use crate::config::DiskWardenConfig;
 use crate::diff_store::DiffStore;
-use crate::models::{DiffItem, DiffReport, OptimizationTarget, PreflightReport};
+use crate::models::{AffectedPathDetail, DiffItem, DiffReport, OptimizationTarget, PreflightReport};
 use crate::platform_fs::{
     create_directory_junction, get_dir_size_info, get_file_size_info, is_reparse_point,
     is_windows, move_path_cross_volume, remove_directory_junction,
@@ -90,6 +90,30 @@ impl InPlaceOptimizer {
         dry_run: bool,
         force_skip_preflight: bool,
     ) -> Result<DiffReport, OptimizerError> {
+        self.execute_with_meta(
+            targets,
+            dry_run,
+            force_skip_preflight,
+            true,
+            "cli",
+            "optimize",
+            "",
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_with_meta(
+        &self,
+        targets: &[OptimizationTarget],
+        dry_run: bool,
+        force_skip_preflight: bool,
+        save_audit: bool,
+        source: &str,
+        trigger_reason: &str,
+        title: &str,
+        related_operation_id: Option<String>,
+    ) -> Result<DiffReport, OptimizerError> {
         if !force_skip_preflight {
             let pre = self.guard.check(targets);
             if !pre.can_execute && !dry_run {
@@ -121,7 +145,7 @@ impl InPlaceOptimizer {
             0.0
         };
 
-        let report = DiffReport {
+        let mut report = DiffReport {
             operation_id: op_id,
             created_at: Utc::now().to_rfc3339(),
             dry_run,
@@ -133,8 +157,17 @@ impl InPlaceOptimizer {
             total_saved_percent: tot_pct,
             total_duration_seconds: total_duration,
             items,
+            source: source.to_string(),
+            trigger_reason: trigger_reason.to_string(),
+            title: title.to_string(),
+            summary: String::new(),
+            guardian_run_id: None,
+            related_operation_id,
         };
-        let _ = self.diff_store.save_report(&report);
+        report.summary = report.effective_summary();
+        if save_audit {
+            let _ = self.diff_store.save_report(&report);
+        }
         Ok(report)
     }
 
@@ -194,7 +227,20 @@ impl InPlaceOptimizer {
             )));
         }
 
-        let undo_report = self.execute(&undo_targets, dry_run, false)?;
+        let undo_report = self.execute_with_meta(
+            &undo_targets,
+            dry_run,
+            false,
+            true,
+            "undo_operation",
+            "undo",
+            &format!(
+                "一键撤销历史操作 {}{}",
+                operation_id,
+                if dry_run { " (演练)" } else { "" }
+            ),
+            Some(operation_id.to_string()),
+        )?;
         if !dry_run {
             self.diff_store.mark_undone(operation_id);
         }
@@ -239,7 +285,20 @@ impl InPlaceOptimizer {
         }
 
         // 隔离副本在隔离区目录中，与客户端运行进程无关，直接跳过进程检查但保留路径/联接安全检查
-        let purge_report = self.execute(&purge_targets, dry_run, true)?;
+        let purge_report = self.execute_with_meta(
+            &purge_targets,
+            dry_run,
+            true,
+            true,
+            "purge_quarantine",
+            "purge_quarantine",
+            &format!(
+                "清空跨盘隔离副本 {}{}",
+                operation_id,
+                if dry_run { " (演练)" } else { "" }
+            ),
+            Some(operation_id.to_string()),
+        )?;
         if !dry_run {
             self.diff_store.mark_undone(operation_id);
         }
@@ -328,6 +387,18 @@ impl InPlaceOptimizer {
                 quarantine_path: None,
                 relocate_target: None,
                 clear_children_only: target.clear_children_only,
+                item_name: path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| target.path.clone()),
+                ring: String::new(),
+                affected_paths: vec![AffectedPathDetail {
+                    path: target.path.clone(),
+                    outcome: "dry_run".into(),
+                    bytes: b_disk,
+                    target_path: target.destination.clone(),
+                    note: dry_msg.into(),
+                }],
             };
         }
 
@@ -431,6 +502,26 @@ impl InPlaceOptimizer {
             1.0
         };
 
+        let detail_outcome = if status != "success" {
+            "failed"
+        } else {
+            match target.strategy.as_str() {
+                "direct_delete" | "purge_quarantine" => "deleted",
+                "safe_quarantine" => "trashed",
+                "restore_quarantine" | "restore_junction" | "ntfs_decompress" => "restored",
+                _ => "updated",
+            }
+        };
+        let detail_target = quarantine_path
+            .clone()
+            .or_else(|| relocate_target.clone())
+            .or_else(|| target.destination.clone());
+        let item_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| target.path.clone());
+
         DiffItem {
             path: target.path.clone(),
             tool_id: target.tool_id.clone(),
@@ -445,11 +536,20 @@ impl InPlaceOptimizer {
             saved_percent: saved_pct,
             compression_ratio: comp_ratio,
             duration_seconds: (t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
-            message,
+            message: message.clone(),
             undone: false,
             quarantine_path,
             relocate_target,
             clear_children_only: target.clear_children_only,
+            item_name,
+            ring: String::new(),
+            affected_paths: vec![AffectedPathDetail {
+                path: target.path.clone(),
+                outcome: detail_outcome.into(),
+                bytes: b_disk.max(a_disk),
+                target_path: detail_target,
+                note: message,
+            }],
         }
     }
 
