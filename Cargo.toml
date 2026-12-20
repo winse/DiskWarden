@@ -1,8 +1,8 @@
 [package]
 name = "agentvault"
-version = "2.0.0"
+version = "3.0.0"
 edition = "2021"
-description = "AgentVault — 纯 Rust 原生 AI Agent 本地存储诊断、可逆优化与可检索归档工具 (Codex / Cursor / Antigravity / OpenCode / WorkBuddy / Claude Code)"
+description = "AgentVault v3.0 — AI 时代的纯 Rust 原生磁盘守护工具（五环治理 · 恢复成本四级自治 · 路径级风控 · 应用内守护 · 内置 MCP/Skill）"
 license = "MIT"
 
 [dependencies]
@@ -13,6 +13,9 @@ zstd = "0.13"
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "0.8"
+globset = "0.4"
+blake3 = "1.5"
 chrono = { version = "0.4", features = ["serde"] }
 rayon = "1.10"
 regex = "1.11"
@@ -26,7 +29,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Dwm",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_Registry",
+    "Win32_System_RestartManager",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

@@ -6,7 +6,8 @@ use std::process::ExitCode;
 
 #[cfg(all(target_os = "windows", not(debug_assertions)))]
 fn attach_parent_console_if_cli() {
-    if std::env::args_os().len() > 1 {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() > 1 && args[1] != "mcp" && args[1] != "internal-compact-vhdx" {
         unsafe {
             windows_sys::Win32::System::Console::AttachConsole(
                 windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,

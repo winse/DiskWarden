@@ -1,0 +1,39 @@
+# AgentVault v3.0 内置 Agent 并行派生沙盒与保护白名单配置
+
+warm_hours = 24
+stale_days_l1 = 4
+
+# 永久保护白名单通配模式（命中则强制标为 L3 不可再生资产）
+protected_globs = [
+    "*Foundry-Demos*",
+    "*DataHealth*",
+    "*-plan.md",
+    "*PLAN*.md",
+    "*.agentvaultkeep",
+]
+
+# 默认扫描的并行实验沙盒根（仅当实际存在时纳入扫描，并自动合并 AutoDiscovery 发现的路径）
+[[sandbox_roots]]
+id = "sandbox_h_run"
+name = "AI 运行实验沙盒 (H:\\run)"
+path = "H:\\run"
+bucket_depth = 2
+enabled = true
+description = "多轮并行 Agent 实验运行现场，按二层子目录分桶计算深层 mtime 与锁状态。"
+
+[[sandbox_roots]]
+id = "sandbox_h_codextemp"
+name = "Codex 临时运行区 (H:\\CodexTemp)"
+path = "H:\\CodexTemp"
+bucket_depth = 1
+enabled = true
+description = "Codex 并行任务派生的临时工作区。"
+
+[[sandbox_roots]]
+id = "sandbox_h_rm_p0_glob"
+name = "RM-P0 历史实验根目录 (H:\\rm-p0-*)"
+path = "H:\\"
+entry_glob = "rm-p0-*"
+bucket_depth = 1
+enabled = true
+description = "H 盘根目录下匹配 rm-p0-* 的多轮回归实验目录。"

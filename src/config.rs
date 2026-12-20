@@ -1,3 +1,4 @@
+use crate::foundation::types::{GuardianConfig, RulesConfig};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -73,6 +74,63 @@ impl AgentVaultConfig {
 
     pub fn scan_snapshot_path(&self) -> PathBuf {
         self.data_dir.join("scan_snapshot.json")
+    }
+
+    pub fn rules_path(&self) -> PathBuf {
+        self.data_dir.join("rules.toml")
+    }
+
+    pub fn guardian_config_path(&self) -> PathBuf {
+        self.data_dir.join("guardian.toml")
+    }
+
+    /// 读取持久化规则配置（不存在时回退内嵌官方规则库）
+    pub fn load_rules(&self) -> RulesConfig {
+        let p = self.rules_path();
+        if p.is_file() {
+            if let Ok(raw) = fs::read_to_string(&p) {
+                if let Ok(cfg) = toml::from_str::<RulesConfig>(&raw) {
+                    return cfg;
+                }
+            }
+        }
+        RulesConfig::builtin()
+    }
+
+    pub fn save_rules(&self, rules: &RulesConfig) -> std::io::Result<()> {
+        self.ensure_data_dir();
+        let body = toml::to_string_pretty(rules)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        fs::write(self.rules_path(), body)
+    }
+
+    /// 导出内置规则库到用户目录以便自定义编辑（若已存在且 force=false 则保留现有文件）
+    pub fn export_builtin_rules(&self, force: bool) -> std::io::Result<PathBuf> {
+        let p = self.rules_path();
+        if !p.exists() || force {
+            self.save_rules(&RulesConfig::builtin())?;
+        }
+        Ok(p)
+    }
+
+    /// 读取应用内守护策略配置
+    pub fn load_guardian_config(&self) -> GuardianConfig {
+        let p = self.guardian_config_path();
+        if p.is_file() {
+            if let Ok(raw) = fs::read_to_string(&p) {
+                if let Ok(cfg) = toml::from_str::<GuardianConfig>(&raw) {
+                    return cfg;
+                }
+            }
+        }
+        GuardianConfig::default()
+    }
+
+    pub fn save_guardian_config(&self, cfg: &GuardianConfig) -> std::io::Result<()> {
+        self.ensure_data_dir();
+        let body = toml::to_string_pretty(cfg)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        fs::write(self.guardian_config_path(), body)
     }
 
     pub fn get_override(&self, tool_id: &str) -> Option<&PathBuf> {

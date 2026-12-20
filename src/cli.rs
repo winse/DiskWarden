@@ -1,30 +1,51 @@
+use crate::agent_bridge::mcp_stdio::run_mcp_stdio_server;
+use crate::agent_bridge::skill_exporter::{
+    install_skills, list_skill_targets, render_disk_guardian_skill_md, render_mcp_json_snippet,
+};
 use crate::archive::{ArchiveSearchEngine, ArchiveStore, ArchiveSyncEngine};
 use crate::config::AgentVaultConfig;
 use crate::diff_store::DiffStore;
+use crate::domains::RingRegistry;
+use crate::foundation::audit_store::AuditStore;
+use crate::foundation::executor::same_vol_trash::{
+    purge_expired_trash, purge_same_volume_trash_entry, restore_from_same_volume_trash,
+};
+use crate::foundation::executor::vhdx_compact::{
+    enable_wsl_sparse_vhd, is_wsl_sparse_vhd_enabled, request_elevated_vhdx_compact,
+    run_internal_compact_vhdx,
+};
+use crate::foundation::guard::ref_and_lease::{
+    inspect_sandbox_lease, write_sandbox_lease, LeaseStatus, KEEP_MARKER_FILE,
+};
+use crate::foundation::guardian::InAppGuardian;
+use crate::foundation::platform_fs::{format_bytes, list_disk_drives};
+use crate::foundation::types::{RingKind, SandboxLease};
 use crate::models::OptimizationTarget;
 use crate::optimizer::{InPlaceOptimizer, OptimizerError};
-use crate::platform_fs::{format_bytes, list_disk_drives};
 use crate::scanner::AssetScanner;
+use chrono::{Duration, Utc};
 use clap::{Parser, Subcommand};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "agentvault",
     version,
-    about = "AgentVault — 纯 Rust 原生 AI Agent 本地存储诊断、可逆优化与可检索归档工具"
+    about = "AgentVault v3.0 — AI 时代的纯 Rust 原生磁盘守护工具（五环治理 · 恢复成本四级自治 · 路径级风控 · 内置 MCP/Skill）"
 )]
 pub struct Cli {
-    /// 自定义 AgentVault 数据目录（存 archive.db 与 operations.db）
+    /// 自定义 AgentVault 数据目录（存 archive.db / operations.db / rules.toml / guardian.toml）
     #[arg(long, global = true)]
     pub data_dir: Option<PathBuf>,
 
-    /// 自定义安全隔离区目录（如 E:\AgentVault-Storage\quarantine）
+    /// 自定义跨盘安全隔离区目录（如 E:\AgentVault-Storage\quarantine）
     #[arg(long, global = true)]
     pub quarantine_dir: Option<PathBuf>,
 
-    /// 覆盖工具数据路径，如 --override cursor=D:\mock\Cursor
+    /// 覆盖 AI 客户端数据路径，如 --override cursor=D:\mock\Cursor
     #[arg(long = "override", global = true)]
     pub overrides: Vec<String>,
 
@@ -34,26 +55,93 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// 启动原生桌面 GUI（不带参数直接运行程序时的默认行为）
+    /// 启动原生暗色桌面工作台 GUI（不带参数直接运行程序时的默认行为）
     Gui,
 
-    /// 盘点各 AI Agent 工具的本地存储占用、异常膨胀与 SQLite 热点
+    /// 盘点本地存储占用：默认兼容 v2 AI 客户端盘点；传入 --rings 执行 v3 五环全景治理扫描
     Scan {
-        /// 仅扫描指定工具 ID（如 codex cursor antigravity opencode workbuddy claude_code）
+        /// 仅扫描指定 AI 客户端 ID（如 codex cursor antigravity opencode workbuddy claude_code）
         #[arg(long, num_args = 0..)]
         tools: Option<Vec<String>>,
+        /// v3 五环治理扫描过滤（all / r1 / r2 / r3 / r4 / r5 / agent_state / agent_sprawl / pattern_and_caches / model_hub / container_vhdx）
+        #[arg(long, num_args = 0..)]
+        rings: Option<Vec<String>>,
         /// 包含预留扩展工具（Windsurf / Cline）
         #[arg(long)]
         include_optional: bool,
+        /// 开启 Win32 Restart Manager 句柄级锁扫描
+        #[arg(long)]
+        deep_locks: bool,
         /// 以 JSON 格式输出完整盘点报告
         #[arg(long)]
         json: bool,
     },
 
-    /// 列出本机各磁盘分区及剩余空间
+    /// 列出本机各磁盘分区余量与水位告警状态
     Drives {
         #[arg(long)]
         json: bool,
+    },
+
+    /// 应用内纯绿色守护引擎（不写注册表/计划任务）：支持单次巡检或前台水位哨兵循环
+    Guard {
+        /// 仅执行一次受 L0/L1 契约约束的巡检后退出
+        #[arg(long)]
+        once: bool,
+        /// 前台持续运行 60s 水位哨兵 + 定时巡检循环（Ctrl+C 即停，零系统残留）
+        #[arg(long)]
+        daemon: bool,
+        /// 查看近期守护运行审计记录与当前水位
+        #[arg(long)]
+        status: bool,
+        /// 演练模式，不删除或移动任何文件
+        #[arg(long)]
+        dry_run: bool,
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 管理 %TEMP% / 工程裁剪 / 沙盒规则库 (rules.toml)
+    Rules {
+        #[command(subcommand)]
+        cmd: RulesCommands,
+    },
+
+    /// 管理 AI 沙盒租约 (.agentvault.toml) 与永久保护哨兵 (.agentvaultkeep)
+    Lease {
+        #[command(subcommand)]
+        cmd: LeaseCommands,
+    },
+
+    /// 管理各盘同盘暂存回收站 (.agentvault-trash)：列表 / 1 秒撤销还原 / 销毁
+    Trash {
+        #[command(subcommand)]
+        cmd: TrashCommands,
+    },
+
+    /// 启动标准 JSON-RPC 2.0 over stdio MCP Server（供 Codex / Claude Code / Cursor / Antigravity 调用）
+    Mcp,
+
+    /// 导出或一键安装 AgentVault Disk Guardian Skill 与 MCP 配置到本机 AI 工具
+    Skill {
+        #[command(subcommand)]
+        cmd: SkillCommands,
+    },
+
+    /// 诊断跨盘 WSL2 / Docker .vhdx 虚拟磁盘空洞与按需单次 UAC 提权紧缩
+    Vhdx {
+        #[command(subcommand)]
+        cmd: VhdxCommands,
+    },
+
+    /// 内部保留命令：按需单次 UAC 提权执行 .vhdx 紧缩子进程
+    #[command(hide = true, name = "internal-compact-vhdx")]
+    InternalCompactVhdx {
+        #[arg(long)]
+        vhdx: PathBuf,
+        #[arg(long)]
+        result_file: Option<PathBuf>,
     },
 
     /// 执行前置风控预检或空间优化（压缩 / VACUUM / 隔离清理 / 跨盘联接）
@@ -99,6 +187,110 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: ArchiveCommands,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RulesCommands {
+    /// 列出当前生效的所有内置与自定义规则
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 导出官方规则库到 %LOCALAPPDATA%\AgentVault\rules.toml 便于自定义编辑
+    Export {
+        #[arg(long)]
+        force: bool,
+    },
+    /// 打印 rules.toml 与 guardian.toml 路径
+    Path,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum LeaseCommands {
+    /// 为临时实验沙盒登记 .agentvault.toml 租约
+    Register {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long, default_value = "manual")]
+        owner: String,
+        #[arg(long, default_value = "experiment")]
+        purpose: String,
+        #[arg(long, default_value_t = 24)]
+        ttl_hours: i64,
+        #[arg(long = "keep")]
+        keep_globs: Vec<String>,
+        #[arg(long, default_value = "same_volume_trash")]
+        on_expire: String,
+    },
+    /// 检查指定目录的沙盒租约与保护状态
+    Inspect {
+        #[arg(long)]
+        path: PathBuf,
+    },
+    /// 在目录中写入 .agentvaultkeep 永久保护标记
+    Keep {
+        #[arg(long)]
+        path: PathBuf,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TrashCommands {
+    /// 列出各盘 .agentvault-trash 中的暂存记录
+    List {
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 1 秒原路撤销还原同盘暂存项
+    Restore { trash_id: String },
+    /// 永久销毁单条同盘暂存项
+    Purge { trash_id: String },
+    /// 清理所有已超过后悔期的暂存项
+    PurgeExpired {
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SkillCommands {
+    /// 查看本机 AI 客户端 Skill 与 MCP 接入状态
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 一键安装 Disk Guardian Skill 到 Codex / Claude Code / Antigravity / Cursor / WorkBuddy
+    Install {
+        #[arg(long, num_args = 0..)]
+        targets: Option<Vec<String>>,
+        /// 同时非破坏性写入 MCP Server 配置
+        #[arg(long)]
+        with_mcp: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 打印 SKILL.md 与通用 MCP JSON 配置片段
+    Print,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum VhdxCommands {
+    /// 扫描全盘 WSL2 与 Docker .vhdx 虚拟磁盘及空洞诊断
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 对指定 .vhdx 发起按需单次 UAC 提权紧缩
+    Compact {
+        #[arg(long)]
+        vhdx: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// 检测并在 %USERPROFILE%\.wslconfig 开启 sparseVhd=true
+    EnableSparse,
 }
 
 #[derive(Subcommand, Debug)]
@@ -169,32 +361,91 @@ pub fn run_cli(cli: Cli) -> i32 {
 
     match cmd {
         Commands::Gui => crate::gui::run_gui(cfg),
+
+        Commands::Mcp => run_mcp_stdio_server(cfg),
+
+        Commands::InternalCompactVhdx { vhdx, result_file } => {
+            let res = run_internal_compact_vhdx(&vhdx, result_file.as_deref());
+            if res.success { 0 } else { 1 }
+        }
+
         Commands::Drives { json } => {
-            let drives = list_disk_drives();
+            let gcfg = cfg.load_guardian_config();
+            let drives: Vec<_> = list_disk_drives()
+                .iter()
+                .map(|d| {
+                    crate::foundation::types::DriveWatermarkStatus::from_drive(
+                        d,
+                        gcfg.warning_free_gb,
+                        gcfg.critical_free_gb,
+                    )
+                })
+                .collect();
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&drives).unwrap_or_else(|_| "[]".into())
                 );
             } else {
-                println!("=== 本机磁盘分区余量 ===");
+                println!("=== AgentVault v3 本机磁盘分区余量与水位 ===");
                 for d in drives {
                     println!(
-                        "  {:<4} 总计 {:>10} | 可用 {:>10} | 已用 {:>5.1}%",
+                        "  {:<4} 总计 {:>10} | 可用 {:>10} | 已用 {:>5.1}% | [{}]",
                         d.drive,
                         format_bytes(d.total_bytes),
                         format_bytes(d.free_bytes),
-                        d.used_percent
+                        d.used_percent,
+                        d.level.label()
                     );
                 }
             }
             0
         }
+
         Commands::Scan {
             tools,
+            rings,
             include_optional,
+            deep_locks,
             json,
         } => {
+            if let Some(ring_args) = rings {
+                let parsed: Vec<RingKind> = if ring_args.is_empty()
+                    || ring_args.iter().any(|s| s.eq_ignore_ascii_case("all"))
+                {
+                    Vec::new()
+                } else {
+                    ring_args
+                        .iter()
+                        .filter_map(|s| RingKind::from_code(s))
+                        .collect()
+                };
+                let rules = cfg.load_rules();
+                let gcfg = cfg.load_guardian_config();
+                let registry = RingRegistry::default_all(include_optional);
+                let report = registry.scan_rings(
+                    &cfg,
+                    &rules,
+                    &gcfg,
+                    if parsed.is_empty() {
+                        None
+                    } else {
+                        Some(&parsed)
+                    },
+                    deep_locks,
+                );
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                    );
+                    return 0;
+                }
+                print_v3_report(&report);
+                return 0;
+            }
+
+            // 向后兼容 v2 AI 客户端盘点输出
             let scanner = AssetScanner::new(cfg);
             let report = scanner.scan_all(tools.as_deref(), include_optional, |_, _| {});
             if json {
@@ -204,85 +455,439 @@ pub fn run_cli(cli: Cli) -> i32 {
                 );
                 return 0;
             }
-            println!(
-                "=== AgentVault v2 资产盘点报告 ({} · 耗时 {:.2}s) ===",
-                report.platform, report.duration_seconds
-            );
-            println!(
-                "总逻辑大小: {} | 总磁盘占用: {} | 第一波可安全清理/隔离: {} | SQLite 空闲页: {} | 异常告警: {} 项\n",
-                format_bytes(report.total_logical_bytes),
-                format_bytes(report.total_disk_bytes),
-                format_bytes(report.total_safe_cleanup_bytes),
-                format_bytes(report.total_reclaimable_sqlite_bytes),
-                report.bloat_alert_count
-            );
-            for t in &report.tools {
-                let status = if t.exists { "已检测" } else { "未找到" };
-                let comp = if t.ntfs_compressed { " [NTFS已压缩]" } else { "" };
-                println!(
-                    "- {} ({}){} : 逻辑 {} / 占用 {} ({} 文件) | {}",
-                    t.name,
-                    status,
-                    comp,
-                    format_bytes(t.logical_bytes),
-                    format_bytes(t.disk_bytes),
-                    t.file_count,
-                    t.path
-                );
-                for sub in &t.children {
-                    if !sub.exists {
-                        continue;
-                    }
-                    let mut tags = Vec::new();
-                    if sub.cleanup_tier == "safe" {
-                        tags.push("安全可隔离".to_string());
-                    }
-                    if let Some(h) = &sub.sqlite_health {
-                        if h.error.is_none() {
-                            tags.push(format!(
-                                "SQLite 空闲页 {} ({:.1}%)",
-                                format_bytes(h.reclaimable_bytes),
-                                h.reclaimable_ratio * 100.0
-                            ));
-                            if !h.diagnosis_summary.is_empty()
-                                && !sub.bloat_warnings.iter().any(|w| w == &h.diagnosis_summary)
-                            {
-                                tags.push(h.diagnosis_summary.clone());
-                            }
-                        }
-                    }
-                    tags.extend(sub.bloat_warnings.iter().cloned());
-                    let extra = if tags.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" [{}]", tags.join(" | "))
-                    };
+            print_v2_report(&report);
+            0
+        }
+
+        Commands::Guard {
+            once,
+            daemon,
+            status,
+            dry_run,
+            json,
+        } => {
+            let rules = cfg.load_rules();
+            let gcfg = cfg.load_guardian_config();
+            let guardian = InAppGuardian::new(cfg.clone(), rules, gcfg);
+            let audit = AuditStore::new(cfg.history_db_path());
+
+            if status {
+                let drives = guardian.poll_drive_watermarks();
+                let runs = audit.list_guardian_runs(10);
+                let total_freed = audit.total_guardian_freed_bytes();
+                if json {
                     println!(
-                        "    ├─ {} ({}): 逻辑 {} / 占用 {}{}",
-                        sub.name,
-                        sub.node_type,
-                        format_bytes(sub.logical_bytes),
-                        format_bytes(sub.disk_bytes),
-                        extra
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "drives": drives,
+                            "total_freed_bytes": total_freed,
+                            "recent_runs": runs,
+                        }))
+                        .unwrap_or_else(|_| "{}".into())
                     );
-                    for child in &sub.children {
-                        if child.is_sqlite {
-                            if let Some(h) = &child.sqlite_health {
-                                if !h.diagnosis_summary.is_empty() {
-                                    println!(
-                                        "    │   └─ {} ({}): {}",
-                                        child.name,
-                                        format_bytes(child.disk_bytes),
-                                        h.diagnosis_summary
-                                    );
-                                }
-                            }
-                        }
+                } else {
+                    println!(
+                        "=== AgentVault 应用内守护状态 (累计静默释放 {}) ===",
+                        format_bytes(total_freed)
+                    );
+                    for d in drives {
+                        println!(
+                            "  {} 可用 {} ({:.1}% 已用) [{}]",
+                            d.drive,
+                            format_bytes(d.free_bytes),
+                            d.used_percent,
+                            d.level.label()
+                        );
+                    }
+                    println!("\n近期守护巡检记录:");
+                    for r in runs {
+                        println!("  - {} | {}", r.started_at, r.summary);
                     }
                 }
+                return 0;
+            }
+
+            if daemon {
+                println!(
+                    "AgentVault 应用内水位守护已启动（每 {}s 轮询磁盘水位，每 {} 分钟定时巡检，纯绿色无注册表驻留，按 Ctrl+C 停止）...",
+                    guardian.guardian_cfg.watermark_poll_seconds,
+                    guardian.guardian_cfg.sweep_interval_minutes
+                );
+                let stop = Arc::new(AtomicBool::new(false));
+                let handle = guardian.spawn_background(stop, |ev| {
+                    if !ev.low_watermark_drives.is_empty() {
+                        println!(
+                            "[低水位告警] {}",
+                            ev.low_watermark_drives.join(", ")
+                        );
+                    }
+                    if let Some(rec) = ev.run_record {
+                        println!("[守护执行] {}", rec.summary);
+                    }
+                });
+                let _ = handle.join();
+                return 0;
+            }
+
+            // 默认或 --once：执行一次受控巡检
+            let _ = once;
+            let rec = guardian.run_once("manual", dry_run);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rec).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!("=== AgentVault 守护巡检完成 ===");
+                println!("{}", rec.summary);
             }
             0
         }
+
+        Commands::Rules { cmd } => match cmd {
+            RulesCommands::List { json } => {
+                let rules = cfg.load_rules();
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rules).unwrap_or_else(|_| "{}".into())
+                    );
+                } else {
+                    println!("=== AgentVault 规则库 ({}) ===", cfg.rules_path().display());
+                    println!(
+                        "TEMP 规则: {} 条 | 保留最新 N 项规则: {} 条 | 工程产物规则: {} 条 | 沙盒根: {} 个 | 自定义规则: {} 条",
+                        rules.temp_rules.len(),
+                        rules.retain_rules.len(),
+                        rules.workspace_artifact_rules.len(),
+                        rules.sandbox_roots.len(),
+                        rules.custom_rules.len()
+                    );
+                    for r in &rules.temp_rules {
+                        println!(
+                            "  [TEMP][{}][{}] {} ({:?}, 冷却 {}h)",
+                            if r.enabled { "ON" } else { "OFF" },
+                            r.restore_cost,
+                            r.name,
+                            r.globs,
+                            r.min_age_hours
+                        );
+                    }
+                    for r in &rules.retain_rules {
+                        println!(
+                            "  [RETAIN][{}][{}] {} ({} -> 保留最新 {})",
+                            if r.enabled { "ON" } else { "OFF" },
+                            r.restore_cost,
+                            r.name,
+                            r.target_rel_suffix,
+                            r.keep_latest_n
+                        );
+                    }
+                    for r in &rules.sandbox_roots {
+                        println!(
+                            "  [SANDBOX][{}] {} -> {} (depth={})",
+                            if r.enabled { "ON" } else { "OFF" },
+                            r.name,
+                            r.path,
+                            r.bucket_depth
+                        );
+                    }
+                }
+                0
+            }
+            RulesCommands::Export { force } => match cfg.export_builtin_rules(force) {
+                Ok(p) => {
+                    println!("已导出规则库到 {}", p.display());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("导出规则库失败: {e}");
+                    1
+                }
+            },
+            RulesCommands::Path => {
+                println!("rules.toml    : {}", cfg.rules_path().display());
+                println!("guardian.toml : {}", cfg.guardian_config_path().display());
+                0
+            }
+        },
+
+        Commands::Lease { cmd } => match cmd {
+            LeaseCommands::Register {
+                path,
+                owner,
+                purpose,
+                ttl_hours,
+                keep_globs,
+                on_expire,
+            } => {
+                let now = Utc::now();
+                let lease = SandboxLease {
+                    schema_version: 1,
+                    owner,
+                    purpose,
+                    created_at: now.to_rfc3339(),
+                    expires_at: (now + Duration::hours(ttl_hours.clamp(1, 720))).to_rfc3339(),
+                    on_expire,
+                    keep_globs,
+                };
+                match write_sandbox_lease(&path, &lease) {
+                    Ok(fp) => {
+                        println!("已登记沙盒租约: {}", fp.display());
+                        println!("{}", serde_json::to_string_pretty(&lease).unwrap_or_default());
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("登记沙盒租约失败: {e}");
+                        1
+                    }
+                }
+            }
+            LeaseCommands::Inspect { path } => {
+                let keep = path.join(KEEP_MARKER_FILE).exists();
+                match inspect_sandbox_lease(&path) {
+                    LeaseStatus::None => {
+                        println!(
+                            "路径 {} 无 .agentvault.toml 租约 (永久保护标记 .agentvaultkeep: {})",
+                            path.display(),
+                            if keep { "存在" } else { "无" }
+                        );
+                    }
+                    LeaseStatus::Active {
+                        lease,
+                        remaining_hours,
+                        file_path,
+                    } => {
+                        println!(
+                            "有效租约 ({})：owner={}, purpose={}, 剩余 {:.1}h, keep_globs={:?}",
+                            file_path.display(),
+                            lease.owner,
+                            lease.purpose,
+                            remaining_hours,
+                            lease.keep_globs
+                        );
+                    }
+                    LeaseStatus::Expired {
+                        lease,
+                        overdue_hours,
+                        file_path,
+                    } => {
+                        println!(
+                            "已过期租约 ({})：owner={}, purpose={}, 已过期 {:.1}h (可按 L1 回收，保留 {:?})",
+                            file_path.display(),
+                            lease.owner,
+                            lease.purpose,
+                            overdue_hours,
+                            lease.keep_globs
+                        );
+                    }
+                }
+                0
+            }
+            LeaseCommands::Keep { path } => {
+                let marker = path.join(KEEP_MARKER_FILE);
+                if let Err(e) = fs::create_dir_all(&path).and_then(|_| {
+                    fs::write(
+                        &marker,
+                        format!("# Protected by AgentVault on {}\n", Utc::now().to_rfc3339()),
+                    )
+                }) {
+                    eprintln!("写入保护标记失败: {e}");
+                    return 1;
+                }
+                println!("已写入永久保护哨兵: {}", marker.display());
+                0
+            }
+        },
+
+        Commands::Trash { cmd } => {
+            let audit = AuditStore::new(cfg.history_db_path());
+            match cmd {
+                TrashCommands::List { all, json } => {
+                    let entries = audit.list_trash_entries(!all, 200);
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".into())
+                        );
+                    } else if entries.is_empty() {
+                        println!("同盘 .agentvault-trash 暂存区为空。");
+                    } else {
+                        println!("=== 同盘暂存回收站 (.agentvault-trash) ===");
+                        for e in entries {
+                            println!(
+                                "  [{}] {} | {} | {} | 到期 {} | 原路径 {}",
+                                e.status,
+                                e.id,
+                                e.name,
+                                format_bytes(e.disk_bytes),
+                                e.expires_at,
+                                e.original_path
+                            );
+                        }
+                    }
+                    0
+                }
+                TrashCommands::Restore { trash_id } => {
+                    match restore_from_same_volume_trash(&trash_id, &audit) {
+                        Ok(rec) => {
+                            println!("已 1 秒原路还原 {} -> {}", rec.id, rec.original_path);
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("还原失败: {e}");
+                            1
+                        }
+                    }
+                }
+                TrashCommands::Purge { trash_id } => {
+                    match purge_same_volume_trash_entry(&trash_id, &audit) {
+                        Ok((rec, bytes)) => {
+                            println!(
+                                "已永久销毁暂存项 {} ({} · 释放 {})",
+                                rec.id,
+                                rec.name,
+                                format_bytes(bytes)
+                            );
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("销毁失败: {e}");
+                            1
+                        }
+                    }
+                }
+                TrashCommands::PurgeExpired { dry_run } => {
+                    let (cnt, freed, errs) = purge_expired_trash(&audit, dry_run);
+                    println!(
+                        "{}清理到期暂存项 {} 条，释放 {}",
+                        if dry_run { "[演练] " } else { "" },
+                        cnt,
+                        format_bytes(freed)
+                    );
+                    for err in errs {
+                        eprintln!("  警告: {err}");
+                    }
+                    0
+                }
+            }
+        }
+
+        Commands::Skill { cmd } => match cmd {
+            SkillCommands::List { json } => {
+                let list = list_skill_targets();
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into())
+                    );
+                } else {
+                    println!("=== 本机 AI 客户端 Disk Guardian Skill / MCP 状态 ===");
+                    for t in list {
+                        println!(
+                            "  {:<12} Skill: {:<6} | MCP: {:<6} | {}",
+                            t.display_name,
+                            if t.installed { "已安装" } else { "未安装" },
+                            if t.mcp_configured { "已配置" } else { "未配置" },
+                            t.skill_file.display()
+                        );
+                    }
+                }
+                0
+            }
+            SkillCommands::Install {
+                targets,
+                with_mcp,
+                json,
+            } => {
+                let res = install_skills(targets.as_deref(), with_mcp, None);
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&res).unwrap_or_else(|_| "[]".into())
+                    );
+                } else {
+                    for r in res {
+                        println!("  [{}] {}", r.display_name, r.message);
+                    }
+                }
+                0
+            }
+            SkillCommands::Print => {
+                let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agentvault.exe"));
+                println!("{}", render_disk_guardian_skill_md(&exe));
+                println!("\n=== 通用 MCP JSON 配置片段 ===\n{}", render_mcp_json_snippet(&exe));
+                0
+            }
+        },
+
+        Commands::Vhdx { cmd } => match cmd {
+            VhdxCommands::List { json } => {
+                let rules = cfg.load_rules();
+                let gcfg = cfg.load_guardian_config();
+                let registry = RingRegistry::default_all(false);
+                let report = registry.scan_rings(
+                    &cfg,
+                    &rules,
+                    &gcfg,
+                    Some(&[RingKind::ContainerVhdx]),
+                    false,
+                );
+                let (sparse_on, wslcfg) = is_wsl_sparse_vhd_enabled();
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "sparse_vhd_enabled": sparse_on,
+                            "wslconfig_path": wslcfg,
+                            "nodes": report.nodes,
+                        }))
+                        .unwrap_or_else(|_| "{}".into())
+                    );
+                } else {
+                    println!(
+                        "=== WSL2 / Docker 容器与 .vhdx 虚拟磁盘诊断 (.wslconfig sparseVhd={}) ===",
+                        sparse_on
+                    );
+                    for n in &report.nodes {
+                        println!(
+                            "  - {} | 物理 {} | 可回收 {} | {}",
+                            n.name,
+                            format_bytes(n.disk_bytes),
+                            format_bytes(n.reclaimable_bytes),
+                            n.path
+                        );
+                        println!("      {}", n.notes);
+                    }
+                }
+                0
+            }
+            VhdxCommands::Compact { vhdx, dry_run } => {
+                match request_elevated_vhdx_compact(&vhdx, dry_run) {
+                    Ok(res) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into())
+                        );
+                        if res.success { 0 } else { 1 }
+                    }
+                    Err(e) => {
+                        eprintln!("VHDX 紧缩失败: {e}");
+                        1
+                    }
+                }
+            }
+            VhdxCommands::EnableSparse => match enable_wsl_sparse_vhd() {
+                Ok(msg) => {
+                    println!("{msg}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("开启 sparseVhd 失败: {e}");
+                    1
+                }
+            },
+        },
+
         Commands::Optimize {
             tool,
             path,
@@ -334,6 +939,7 @@ pub fn run_cli(cli: Cli) -> i32 {
                 }
             }
         }
+
         Commands::Undo {
             operation_id,
             dry_run,
@@ -353,6 +959,7 @@ pub fn run_cli(cli: Cli) -> i32 {
                 }
             }
         }
+
         Commands::History { limit } => {
             let store = DiffStore::new(cfg.history_db_path());
             let list = store.list_reports(limit);
@@ -362,6 +969,7 @@ pub fn run_cli(cli: Cli) -> i32 {
             );
             0
         }
+
         Commands::Archive { cmd } => match cmd {
             ArchiveCommands::Sync { tools, full } => {
                 let engine = ArchiveSyncEngine::new(cfg);
@@ -444,5 +1052,138 @@ pub fn run_cli(cli: Cli) -> i32 {
                 0
             }
         },
+    }
+}
+
+fn print_v3_report(report: &crate::foundation::types::FullGovernanceReport) {
+    println!(
+        "=== AgentVault v3.0 五环磁盘守护全景报告 ({} · 耗时 {:.2}s) ===",
+        report.platform, report.duration_seconds
+    );
+    println!(
+        "总纳管占用: {} | 可回收合计: {} [L0 直清: {} | L1 暂存: {} | L2 手动: {}] | L3 保护: {}\n",
+        format_bytes(report.total_disk_bytes),
+        format_bytes(report.total_reclaimable_bytes),
+        format_bytes(report.total_l0_reclaimable_bytes),
+        format_bytes(report.total_l1_reclaimable_bytes),
+        format_bytes(report.total_l2_reclaimable_bytes),
+        format_bytes(report.total_l3_protected_bytes),
+    );
+    println!("分区水位:");
+    for d in &report.drives {
+        println!(
+            "  {:<4} 可用 {:>10} / {:>10} ({:>5.1}% 已用) [{}]",
+            d.drive,
+            format_bytes(d.free_bytes),
+            format_bytes(d.total_bytes),
+            d.used_percent,
+            d.level.label()
+        );
+    }
+    println!("\n五环空间汇总:");
+    for s in &report.ring_summaries {
+        println!(
+            "  {:<18} 项数 {:>3} | 总占 {:>10} | 可回收 {:>10} (L0 {} / L1 {} / L2 {}) | 锁定 {} 项",
+            s.label,
+            s.node_count,
+            format_bytes(s.total_disk_bytes),
+            format_bytes(s.total_reclaimable_bytes),
+            format_bytes(s.l0_bytes),
+            format_bytes(s.l1_bytes),
+            format_bytes(s.l2_bytes),
+            s.locked_count
+        );
+    }
+    println!("\n重点治理项 (Top 30):");
+    let mut sorted = report.nodes.clone();
+    sorted.sort_by(|a, b| {
+        b.reclaimable_bytes
+            .cmp(&a.reclaimable_bytes)
+            .then_with(|| b.disk_bytes.cmp(&a.disk_bytes))
+    });
+    for n in sorted.iter().take(30) {
+        let locks: Vec<String> = n.lock_evidence.iter().map(|e| e.summary.clone()).collect();
+        let lock_tag = if locks.is_empty() {
+            String::new()
+        } else {
+            format!(" [锁: {}]", locks.join("; "))
+        };
+        println!(
+            "  [{}][{}] {} | 占 {} / 可省 {} | 建议 {} | {}{}",
+            n.ring.short_label(),
+            n.effective_tier.code(),
+            n.name,
+            format_bytes(n.disk_bytes),
+            format_bytes(n.reclaimable_bytes),
+            n.recommended_action.as_str(),
+            Path::new(&n.path).display(),
+            lock_tag
+        );
+    }
+}
+
+fn print_v2_report(report: &crate::models::ScanReport) {
+    println!(
+        "=== AgentVault AI 客户端资产盘点报告 ({} · 耗时 {:.2}s) ===",
+        report.platform, report.duration_seconds
+    );
+    println!(
+        "总逻辑大小: {} | 总磁盘占用: {} | 第一波可安全清理/隔离: {} | SQLite 空闲页: {} | 异常告警: {} 项\n",
+        format_bytes(report.total_logical_bytes),
+        format_bytes(report.total_disk_bytes),
+        format_bytes(report.total_safe_cleanup_bytes),
+        format_bytes(report.total_reclaimable_sqlite_bytes),
+        report.bloat_alert_count
+    );
+    for t in &report.tools {
+        let status = if t.exists { "已检测" } else { "未找到" };
+        let comp = if t.ntfs_compressed { " [NTFS已压缩]" } else { "" };
+        println!(
+            "- {} ({}){} : 逻辑 {} / 占用 {} ({} 文件) | {}",
+            t.name,
+            status,
+            comp,
+            format_bytes(t.logical_bytes),
+            format_bytes(t.disk_bytes),
+            t.file_count,
+            t.path
+        );
+        for sub in &t.children {
+            if !sub.exists {
+                continue;
+            }
+            let mut tags = Vec::new();
+            if sub.cleanup_tier == "safe" {
+                tags.push("安全可隔离".to_string());
+            }
+            if let Some(h) = &sub.sqlite_health {
+                if h.error.is_none() {
+                    tags.push(format!(
+                        "SQLite 空闲页 {} ({:.1}%)",
+                        format_bytes(h.reclaimable_bytes),
+                        h.reclaimable_ratio * 100.0
+                    ));
+                    if !h.diagnosis_summary.is_empty()
+                        && !sub.bloat_warnings.iter().any(|w| w == &h.diagnosis_summary)
+                    {
+                        tags.push(h.diagnosis_summary.clone());
+                    }
+                }
+            }
+            tags.extend(sub.bloat_warnings.iter().cloned());
+            let extra = if tags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", tags.join(" | "))
+            };
+            println!(
+                "    ├─ {} ({}): 逻辑 {} / 占用 {}{}",
+                sub.name,
+                sub.node_type,
+                format_bytes(sub.logical_bytes),
+                format_bytes(sub.disk_bytes),
+                extra
+            );
+        }
     }
 }

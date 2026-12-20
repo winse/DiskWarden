@@ -1,0 +1,86 @@
+# AgentVault v3.0 内置工程工作区裁剪与构建产物规则库
+
+[[retain_rules]]
+id = "workspace_flutter_build_hashes"
+name = "Flutter .dart_tool/flutter_build 历史哈希裁剪"
+enabled = true
+target_rel_suffix = ".dart_tool/flutter_build"
+hash_dirs_only = true
+keep_latest_n = 1
+keep_file_globs = ["dart_plugin_registrant.dart", "*.stamp", "*.json"]
+min_age_hours = 12
+restore_cost = "L0"
+description = "Flutter 每次环境微调都会在 flutter_build 下新建 ~600MB 的 32 位哈希目录且从不淘汰旧哈希；保留最新 1 个并裁剪旧哈希。"
+
+[[workspace_artifact_rules]]
+id = "workspace_flutter_verify_logs"
+name = "Dart/Flutter AI 验证日志与测试缓存"
+enabled = true
+kind = "subdir_pattern"
+parent_dir = ".dart_tool"
+entry_globs = ["*verify*", "*.log", "*.dill.track.dill", "test_cache*"]
+marker_files = ["pubspec.yaml"]
+min_age_hours = 24
+restore_cost = "L0"
+action = "fast_purge"
+description = "Flutter 工程 .dart_tool 下堆积的 AI 自动化验证日志与临时编译中间态。"
+
+[[workspace_artifact_rules]]
+id = "workspace_build_test_cache"
+name = "工程 build/test_cache 测试缓存"
+enabled = true
+kind = "rel_path"
+rel_path = "build/test_cache"
+marker_files = ["pubspec.yaml", "build.gradle", "build.gradle.kts", "pom.xml"]
+min_age_hours = 24
+restore_cost = "L0"
+action = "fast_purge"
+description = "自动化测试生成的临时缓存目录，可随时重建。"
+
+[[workspace_artifact_rules]]
+id = "kondo_rust_target"
+name = "闲置 Rust 工程 target/ 构建产物"
+enabled = true
+kind = "kondo_build_dir"
+rel_path = "target"
+marker_files = ["Cargo.toml"]
+min_age_hours = 336
+restore_cost = "L2"
+action = "fast_purge"
+description = "超过 14 天未修改的 Rust 工程 target/ 编译缓存（L2：重建需重新编译，绝不自动清理）。"
+
+[[workspace_artifact_rules]]
+id = "kondo_node_modules"
+name = "闲置前端工程 node_modules/"
+enabled = true
+kind = "kondo_build_dir"
+rel_path = "node_modules"
+marker_files = ["package.json"]
+min_age_hours = 504
+restore_cost = "L2"
+action = "fast_purge"
+description = "超过 21 天未修改的前端工程 node_modules/（L2：需重新 npm/pnpm install，绝不自动清理）。"
+
+[[workspace_artifact_rules]]
+id = "kondo_gradle_build"
+name = "闲置 Java/Android 工程 .gradle/ 与 build/"
+enabled = true
+kind = "kondo_build_dir"
+rel_path = ".gradle"
+marker_files = ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]
+min_age_hours = 504
+restore_cost = "L2"
+action = "fast_purge"
+description = "超过 21 天未修改的 Gradle 工程局部缓存（L2：绝不自动清理）。"
+
+[[workspace_artifact_rules]]
+id = "kondo_python_venv"
+name = "闲置 Python 虚拟环境 .venv/"
+enabled = true
+kind = "kondo_build_dir"
+rel_path = ".venv"
+marker_files = ["pyproject.toml", "requirements.txt", "setup.py"]
+min_age_hours = 720
+restore_cost = "L2"
+action = "fast_purge"
+description = "超过 30 天未修改的 Python 虚拟环境（L2：需重新 uv/pip 安装，绝不自动清理）。"

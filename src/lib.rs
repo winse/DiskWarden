@@ -1,8 +1,11 @@
 pub mod adapters;
+pub mod agent_bridge;
 pub mod archive;
 pub mod cli;
 pub mod config;
 pub mod diff_store;
+pub mod domains;
+pub mod foundation;
 pub mod gui;
 pub mod models;
 pub mod optimizer;

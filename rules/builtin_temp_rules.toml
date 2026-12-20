@@ -1,0 +1,70 @@
+# AgentVault v3.0 内置 %TEMP% 孤儿规则包
+# 用户可在 %LOCALAPPDATA%\AgentVault\rules.toml 中覆盖或新增自定义规则
+
+[[temp_rules]]
+id = "temp_flutter_tools"
+name = "Flutter / Dart 孤儿编译临时目录"
+enabled = true
+globs = ["flutter_tools*", "flutter_test_compiler*"]
+min_age_hours = 2
+restore_cost = "L0"
+action = "fast_purge"
+lock_hints = ["dart.exe", "dartaotruntime.exe", "flutter_tester.exe"]
+description = "Flutter CLI / 测试编译器遗留的临时目录，过冷却期且无句柄/路径锁时可零成本直清。"
+
+[[temp_rules]]
+id = "temp_jvm_mockito_hsperf"
+name = "JVM / Mockito / JNA 临时缓存"
+enabled = true
+globs = ["mockitoboot*.jar", "hsperfdata_*", "jna-*", "gradle-worker-classpath*"]
+min_age_hours = 6
+restore_cost = "L0"
+action = "fast_purge"
+lock_hints = ["java.exe", "javaw.exe"]
+description = "Java/Gradle 测试与 JVM 性能计数器临时文件，退出后不会自动回收。"
+
+[[temp_rules]]
+id = "temp_foundry_codex_smoke"
+name = "Agent 冒烟与索引临时沙盒"
+enabled = true
+globs = ["foundry-rm-smoke-*", "foundry-mcp-tools*", "codex-index-*", "agentvault-tmp-*"]
+min_age_hours = 4
+restore_cost = "L0"
+action = "fast_purge"
+lock_hints = ["python.exe", "node.exe", "codex.exe"]
+description = "AI Agent 运行自动化验证或代码索引时生成的临时目录。"
+
+[[temp_rules]]
+id = "temp_browser_headless"
+name = "无头浏览器 Profile 与 Playwright 残留"
+enabled = true
+globs = [
+    "scoped_dir*",
+    "playwright*",
+    "puppeteer_dev_chrome_profile-*",
+    "playwright-artifacts-*",
+    "chromium_profile_*",
+]
+min_age_hours = 4
+restore_cost = "L0"
+action = "fast_purge"
+lock_hints = ["chrome.exe", "msedge.exe", "chromium.exe", "firefox.exe"]
+description = "Playwright / Puppeteer / Computer-Use 无头浏览器崩溃或未正常关闭遗留的临时配置文件。"
+
+[[temp_rules]]
+id = "temp_build_updaters"
+name = "MSBuild / NuGet / 客户端更新器残留"
+enabled = true
+globs = [
+    "MSBuildTemp*",
+    "NuGetScratch*",
+    "cursor-inno-updater-*",
+    "rust_mozprofile*",
+    "vscode-update-*",
+    "SquirrelTemp*",
+]
+min_age_hours = 12
+restore_cost = "L0"
+action = "fast_purge"
+lock_hints = ["msbuild.exe", "dotnet.exe", "cursor.exe"]
+description = "构建系统草稿区与客户端自动更新器下载遗留安装包。"
