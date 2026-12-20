@@ -88,6 +88,12 @@ pub enum Commands {
         /// 仅执行一次受 L0/L1 契约约束的巡检后退出
         #[arg(long)]
         once: bool,
+        /// 限定巡检的治理环（如 r1 / r2 / r3 / r4）
+        #[arg(long, num_args = 0..)]
+        rings: Option<Vec<String>>,
+        /// 仅执行 L0 零恢复成本项直清/裁剪，跳过 L1 同盘暂存
+        #[arg(long)]
+        l0_only: bool,
         /// 前台持续运行 60s 水位哨兵 + 定时巡检循环（Ctrl+C 即停，零系统残留）
         #[arg(long)]
         daemon: bool,
@@ -461,6 +467,8 @@ pub fn run_cli(cli: Cli) -> i32 {
 
         Commands::Guard {
             once,
+            rings,
+            l0_only,
             daemon,
             status,
             dry_run,
@@ -531,7 +539,29 @@ pub fn run_cli(cli: Cli) -> i32 {
 
             // 默认或 --once：执行一次受控巡检
             let _ = once;
-            let rec = guardian.run_once("manual", dry_run);
+            let ring_list: Vec<RingKind> = rings
+                .as_deref()
+                .map(|rs| {
+                    rs.iter()
+                        .filter_map(|s| RingKind::from_code(s))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let rec = if ring_list.is_empty() && !l0_only {
+                guardian.run_once("manual", dry_run)
+            } else {
+                let effective_rings = if ring_list.is_empty() {
+                    vec![
+                        RingKind::AgentState,
+                        RingKind::AgentSprawl,
+                        RingKind::PatternAndCaches,
+                        RingKind::ModelHub,
+                    ]
+                } else {
+                    ring_list
+                };
+                guardian.run_once_filtered("manual", dry_run, &effective_rings, l0_only)
+            };
             if json {
                 println!(
                     "{}",

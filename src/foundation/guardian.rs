@@ -66,21 +66,43 @@ impl InAppGuardian {
 
     /// 执行一次受恢复成本四级契约与熔断上限严格约束的守护巡检
     pub fn run_once(&self, trigger_reason: &str, dry_run: bool) -> GuardianRunRecord {
-        let registry = RingRegistry::default_all(false);
-        // 守护重点巡检 1/2/3/4 环（第 5 环 Docker/VHDX 全为 L2，绝不自动动刀）
-        let report = registry.scan_rings(
-            &self.config,
-            &self.rules,
-            &self.guardian_cfg,
-            Some(&[
+        self.run_once_filtered(
+            trigger_reason,
+            dry_run,
+            &[
                 RingKind::AgentState,
                 RingKind::AgentSprawl,
                 RingKind::PatternAndCaches,
                 RingKind::ModelHub,
-            ]),
+            ],
+            false,
+        )
+    }
+
+    /// 执行按指定环与可选“仅 L0 零成本清理”约束的守护巡检
+    pub fn run_once_filtered(
+        &self,
+        trigger_reason: &str,
+        dry_run: bool,
+        rings: &[RingKind],
+        l0_only: bool,
+    ) -> GuardianRunRecord {
+        let registry = RingRegistry::default_all(false);
+        let report = registry.scan_rings(
+            &self.config,
+            &self.rules,
+            &self.guardian_cfg,
+            if rings.is_empty() { None } else { Some(rings) },
             false,
         );
-        self.run_once_on_nodes(&report.nodes, trigger_reason, dry_run)
+        if l0_only {
+            let mut cfg_l0 = self.guardian_cfg.clone();
+            cfg_l0.auto_trash_l1 = false;
+            let scoped = Self::new(self.config.clone(), self.rules.clone(), cfg_l0);
+            scoped.run_once_on_nodes(&report.nodes, trigger_reason, dry_run)
+        } else {
+            self.run_once_on_nodes(&report.nodes, trigger_reason, dry_run)
+        }
     }
 
     /// 在给定节点集合上执行一次自治守护（便于单元测试直接注入可控节点树）

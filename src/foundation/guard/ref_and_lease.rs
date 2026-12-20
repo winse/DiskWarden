@@ -1,4 +1,6 @@
-use crate::foundation::platform_fs::{is_reparse_point, normalize_path_key};
+use crate::foundation::platform_fs::{
+    is_path_same_or_descendant, is_reparse_point, normalize_path_key,
+};
 use crate::foundation::scanner::compile_globset;
 use crate::foundation::types::SandboxLease;
 use chrono::{DateTime, Utc};
@@ -160,7 +162,7 @@ impl CrossRefIndex {
     /// `active_roots`: 需要扫描其中脚本的活跃/保护源目录；
     /// `candidate_buckets`: 需要检查是否被其他目录引用的候选桶目录列表。
     pub fn build(active_roots: &[PathBuf], candidate_buckets: &[PathBuf]) -> Self {
-        let mut bucket_tokens: Vec<(String, String, String)> = Vec::new();
+        let mut bucket_tokens: Vec<(String, PathBuf, String, String)> = Vec::new();
         for b in candidate_buckets {
             let Some(name) = b.file_name().and_then(|n| n.to_str()) else {
                 continue;
@@ -170,7 +172,7 @@ impl CrossRefIndex {
                 continue;
             }
             let key = normalize_path_key(b);
-            bucket_tokens.push((key, name.to_string(), name.to_ascii_lowercase()));
+            bucket_tokens.push((key, b.clone(), name.to_string(), name.to_ascii_lowercase()));
         }
         if bucket_tokens.is_empty() || active_roots.is_empty() {
             return Self::default();
@@ -181,15 +183,15 @@ impl CrossRefIndex {
             .filter(|src_root| src_root.is_dir() && !is_reparse_point(src_root))
             .map(|src_root| {
                 let mut local: HashMap<String, Vec<CrossScriptReference>> = HashMap::new();
-                let src_root_key = normalize_path_key(src_root);
                 let script_files = collect_script_files(src_root, 2, 80);
                 for sf in script_files {
                     let Ok(content) = fs::read_to_string(&sf) else {
                         continue;
                     };
                     let content_low = content.to_ascii_lowercase();
-                    for (b_key, b_name, b_low) in &bucket_tokens {
-                        if b_key == &src_root_key {
+                    for (b_key, b_path, b_name, b_low) in &bucket_tokens {
+                        // 忽略脚本自身位于目标桶内部的情况（杜绝自引用误报）
+                        if is_path_same_or_descendant(&sf, b_path) {
                             continue;
                         }
                         if !content_low.contains(b_low.as_str()) {

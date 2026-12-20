@@ -124,7 +124,18 @@ pub fn scan_sandbox_roots(
         }
     }
 
-    // 构建跨脚本引用图（如活跃目录脚本中硬编码引用了 ocr899 / oms2348 / round21）
+    // 同时将沙盒父容器目录（如 H:\run、H:\run\dl11）纳入引用图源（扫描其顶层编排脚本对兄弟桶的引用）
+    let mut parent_seen = HashSet::new();
+    for (_, _, item) in &all_buckets {
+        if let Some(par) = item.bucket_path.parent() {
+            let pk = normalize_path_key(par);
+            if pk.len() > 3 && parent_seen.insert(pk) {
+                active_or_protected_roots.push(par.to_path_buf());
+            }
+        }
+    }
+
+    // 构建跨脚本引用图（如活跃目录或父编排脚本中硬编码引用了 ocr899 / oms2348 / round21）
     let cross_refs = CrossRefIndex::build(&active_or_protected_roots, &candidate_paths);
     let guard_with_refs = SafetyGuard {
         processes: base_guard.processes.clone(),
