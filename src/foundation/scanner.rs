@@ -303,7 +303,7 @@ pub fn scan_shallow_buckets(
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".agentvault") || name.eq_ignore_ascii_case("$RECYCLE.BIN") {
+        if name.starts_with(".diskwarden") || name.eq_ignore_ascii_case("$RECYCLE.BIN") {
             continue;
         }
         if let Some(m) = &matcher {
@@ -319,10 +319,10 @@ pub fn scan_shallow_buckets(
         target_buckets = level1;
     } else {
         for (p1, name1) in level1 {
-            // 如果一级目录本身就是独立工程/git 仓库或含 .agentvault.toml/.agentvaultkeep，直接作为一个桶
+            // 如果一级目录本身就是独立工程/git 仓库或含 .diskwarden.toml/.diskwardenkeep，直接作为一个桶
             let is_self_project = p1.join(".git").exists()
-                || p1.join(".agentvault.toml").exists()
-                || p1.join(".agentvaultkeep").exists();
+                || p1.join(".diskwarden.toml").exists()
+                || p1.join(".diskwardenkeep").exists();
             if is_self_project {
                 target_buckets.push((p1, name1));
                 continue;
@@ -417,7 +417,7 @@ pub fn discover_workspace_targets(
         ".vscode",
         ".next",
         ".nuxt",
-        ".agentvault-trash",
+        ".diskwarden-trash",
     ];
 
     for root in roots {

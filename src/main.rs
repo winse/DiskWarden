@@ -1,6 +1,6 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
-use agentvault::cli::{run_cli, Cli};
+use diskwarden::cli::{run_cli, Cli};
 use clap::Parser;
 use std::process::ExitCode;
 

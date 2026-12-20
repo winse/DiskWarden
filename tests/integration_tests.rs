@@ -1,23 +1,23 @@
-use agentvault::adapters::codex::CodexAdapter;
-use agentvault::adapters::cursor::CursorAdapter;
-use agentvault::adapters::opencode::OpenCodeAdapter;
-use agentvault::adapters::ToolAdapter;
-use agentvault::archive::{ArchiveSearchEngine, ArchiveStore, ArchiveSyncEngine};
-use agentvault::config::AgentVaultConfig;
-use agentvault::diff_store::DiffStore;
-use agentvault::models::OptimizationTarget;
-use agentvault::optimizer::{InPlaceOptimizer, OptimizerError};
-use agentvault::platform_fs::is_reparse_point;
-use agentvault::preflight::PreflightGuard;
-use agentvault::scanner::AssetScanner;
-use agentvault::sqlite_diag::diagnose_sqlite;
+use diskwarden::adapters::codex::CodexAdapter;
+use diskwarden::adapters::cursor::CursorAdapter;
+use diskwarden::adapters::opencode::OpenCodeAdapter;
+use diskwarden::adapters::ToolAdapter;
+use diskwarden::archive::{ArchiveSearchEngine, ArchiveStore, ArchiveSyncEngine};
+use diskwarden::config::DiskWardenConfig;
+use diskwarden::diff_store::DiffStore;
+use diskwarden::models::OptimizationTarget;
+use diskwarden::optimizer::{InPlaceOptimizer, OptimizerError};
+use diskwarden::platform_fs::is_reparse_point;
+use diskwarden::preflight::PreflightGuard;
+use diskwarden::scanner::AssetScanner;
+use diskwarden::sqlite_diag::diagnose_sqlite;
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-fn create_mock_workspace(base: &Path) -> AgentVaultConfig {
+fn create_mock_workspace(base: &Path) -> DiskWardenConfig {
     // 1. Cursor (legacy User root compat)
     let cursor_root = base.join("Cursor").join("User");
     fs::create_dir_all(cursor_root.join("globalStorage")).unwrap();
@@ -43,7 +43,7 @@ fn create_mock_workspace(base: &Path) -> AgentVaultConfig {
             "name": "优化 SQLite VACUUM 与 NTFS 压缩方案",
             "createdAt": 1733400000000i64,
             "lastUpdatedAt": 1733403600000i64,
-            "workspacePath": "C:\\Users\\P16\\projects\\agentvault",
+            "workspacePath": "C:\\Users\\P16\\projects\\diskwarden",
             "conversation": [
                 {"type": 1, "text": "state.vscdb 已经 35GB 了，怎么安全回收空闲页而不删记录？"},
                 {"type": 2, "text": "可以先通过只读 PRAGMA freelist_count 诊断，再在退出 Cursor 后执行 SQLite VACUUM。"}
@@ -109,12 +109,12 @@ fn create_mock_workspace(base: &Path) -> AgentVaultConfig {
 
     // 5. Claude Code
     let cl_root = base.join(".claude");
-    fs::create_dir_all(cl_root.join("projects").join("agentvault")).unwrap();
+    fs::create_dir_all(cl_root.join("projects").join("diskwarden")).unwrap();
     let cl_lines = [
-        serde_json::json!({"sessionId": "cl-001", "cwd": "C:\\agentvault", "timestamp": "2026-12-06T08:00:00Z", "message": {"role": "user", "content": "FTS5 trigram 分词器支持中文检索吗？"}}).to_string(),
-        serde_json::json!({"sessionId": "cl-001", "cwd": "C:\\agentvault", "timestamp": "2026-12-06T08:00:10Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "支持！trigram 会按 3 字符切片，中文和英文代码片段都能毫秒级检索。"}]}}).to_string(),
+        serde_json::json!({"sessionId": "cl-001", "cwd": "C:\\diskwarden", "timestamp": "2026-12-06T08:00:00Z", "message": {"role": "user", "content": "FTS5 trigram 分词器支持中文检索吗？"}}).to_string(),
+        serde_json::json!({"sessionId": "cl-001", "cwd": "C:\\diskwarden", "timestamp": "2026-12-06T08:00:10Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "支持！trigram 会按 3 字符切片，中文和英文代码片段都能毫秒级检索。"}]}}).to_string(),
     ];
-    fs::write(cl_root.join("projects").join("agentvault").join("sess_cl_1.jsonl"), cl_lines.join("\n") + "\n").unwrap();
+    fs::write(cl_root.join("projects").join("diskwarden").join("sess_cl_1.jsonl"), cl_lines.join("\n") + "\n").unwrap();
 
     // 6. OpenCode
     let oc_root = base.join("opencode");
@@ -143,7 +143,7 @@ fn create_mock_workspace(base: &Path) -> AgentVaultConfig {
     let data_dir = base.join("vault_data");
     fs::create_dir_all(&data_dir).unwrap();
 
-    AgentVaultConfig {
+    DiskWardenConfig {
         data_dir,
         quarantine_dir: Some(base.join("vault_quarantine")),
         tool_path_overrides: overrides,

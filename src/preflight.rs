@@ -1,5 +1,5 @@
 use crate::adapters::get_adapter;
-use crate::config::AgentVaultConfig;
+use crate::config::DiskWardenConfig;
 use crate::models::{OptimizationTarget, PreflightCheckItem, PreflightReport, SideEffectNotice};
 use crate::platform_fs::{
     check_write_permission, format_bytes, get_dir_size_info, get_free_disk_bytes, is_reparse_point,
@@ -60,13 +60,13 @@ fn is_subpath(child: &Path, parent: &Path) -> bool {
 }
 
 pub struct PreflightGuard {
-    pub config: AgentVaultConfig,
+    pub config: DiskWardenConfig,
     process_provider: ProcessProvider,
     free_space_provider: FreeSpaceProvider,
 }
 
 impl PreflightGuard {
-    pub fn new(config: AgentVaultConfig) -> Self {
+    pub fn new(config: DiskWardenConfig) -> Self {
         Self {
             config,
             process_provider: Box::new(list_running_process_names),
@@ -75,7 +75,7 @@ impl PreflightGuard {
     }
 
     pub fn with_providers(
-        config: AgentVaultConfig,
+        config: DiskWardenConfig,
         process_provider: ProcessProvider,
         free_space_provider: FreeSpaceProvider,
     ) -> Self {
@@ -457,7 +457,7 @@ impl PreflightGuard {
                         severity: "blocker".into(),
                         passed: false,
                         title: format!("缺少跨盘迁移目标路径 ({tname})"),
-                        detail: "请在顶部目标盘栏指定目标路径（如 E:\\AgentVault-Storage）。".into(),
+                        detail: "请在顶部目标盘栏指定目标路径（如 E:\\DiskWarden-Storage）。".into(),
                         target_path: Some(item.path.clone()),
                     });
                     continue;
@@ -646,7 +646,7 @@ impl PreflightGuard {
         notices
     }
 
-    fn is_known_safe_target(config: &AgentVaultConfig, tool_id: &str, target: &Path) -> bool {
+    fn is_known_safe_target(config: &DiskWardenConfig, tool_id: &str, target: &Path) -> bool {
         let Some(adapter) = get_adapter(tool_id) else {
             return false;
         };

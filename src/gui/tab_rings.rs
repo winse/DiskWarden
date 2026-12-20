@@ -3,7 +3,7 @@ use crate::foundation::types::{
     GovernanceAction, GovernanceNode, RestoreCostTier, RingKind, ThermalTier,
 };
 use crate::gui::theme_icons::*;
-use crate::gui::{AgentVaultApp, TierFilter};
+use crate::gui::{DiskWardenApp, TierFilter};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, RichText, ScrollArea, Sense,
     Stroke, Vec2,
@@ -56,7 +56,7 @@ impl RingTableCols {
     }
 }
 
-impl AgentVaultApp {
+impl DiskWardenApp {
     pub fn render_rings_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut quick_sel_l0 = false;
         let mut quick_sel_l1 = false;
@@ -194,7 +194,7 @@ impl AgentVaultApp {
                         egui::TextEdit::singleline(&mut self.custom_destination)
                             .desired_width(195.0)
                             .text_color(TEXT_PRIMARY)
-                            .hint_text(r"如 E:\AgentVault-Storage"),
+                            .hint_text(r"如 E:\DiskWarden-Storage"),
                     );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

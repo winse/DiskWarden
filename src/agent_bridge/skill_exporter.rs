@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const SKILL_SLUG: &str = "agentvault-disk-guardian";
+pub const SKILL_SLUG: &str = "diskwarden";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSkillTarget {
@@ -31,26 +31,26 @@ pub fn render_disk_guardian_skill_md(exe_path: &Path) -> String {
     let exe_str = exe_path.display();
     format!(
         r#"---
-name: agentvault-disk-guardian
-description: Use AgentVault Disk Guardian before creating large scratch/build directories and after finishing experiments to prevent C:/H:/D: disk exhaustion, register .agentvault.toml TTL leases, and safely reclaim scratch dirs instead of raw rm -rf.
+name: diskwarden
+description: Use DiskWarden before creating large scratch/build directories and after finishing experiments to prevent C:/H:/D: disk exhaustion, register .diskwarden.toml TTL leases, and safely reclaim scratch dirs instead of raw rm -rf.
 ---
 
-# AgentVault Disk Guardian Skill
+# DiskWarden Skill
 
 When running multi-round builds, smoke tests, Git worktrees, browser automation, or model experiments on this machine:
 
 ## 1. Check Disk Watermark Before Writing Large Artifacts
 - Call MCP tool `disk_guardian_status` (or run `"{exe_str}" drives --json`).
-- Never dump large temporary builds, test caches, or sandboxes onto a drive in `Critical` watermark (e.g., `C:` with `< 10 GB` free). Prefer the `recommended_scratch_drive` returned by AgentVault.
+- Never dump large temporary builds, test caches, or sandboxes onto a drive in `Critical` watermark (e.g., `C:` with `< 10 GB` free). Prefer the `recommended_scratch_drive` returned by DiskWarden.
 
-## 2. Register a Scratch Lease (`.agentvault.toml`)
+## 2. Register a Scratch Lease (`.diskwarden.toml`)
 - Whenever creating a temporary experiment directory or Git worktree, call MCP tool `register_scratch_lease` (or run `"{exe_str}" lease register --path <dir> --owner <agent> --purpose "<desc>" --ttl-hours 24 --keep "report.md" --keep "dist/*.zip"`).
 - Active leases are strictly protected as **L3** until expiry; after expiry they automatically downgrade to **L1** (same-volume trash with 48h undo window) while preserving every `keep_globs` deliverable.
-- To permanently protect an irreplaceable directory, create a `.agentvaultkeep` marker (or run `"{exe_str}" lease keep --path <dir>`).
+- To permanently protect an irreplaceable directory, create a `.diskwardenkeep` marker (or run `"{exe_str}" lease keep --path <dir>`).
 
 ## 3. Reclaim Completed Scratch Safely (Never Blind `rm -rf`)
 - On task completion, call MCP tool `reclaim_completed_scratch` with `mode: "same_volume_trash"` (default) instead of running `rm -rf` / `Remove-Item -Recurse -Force`.
-- AgentVault enforces process/handle locks, Docker Bind-Mount protection, Git dirty-worktree checks, cross-script references, and writes full audit logs to `operations.db`.
+- DiskWarden enforces process/handle locks, Docker Bind-Mount protection, Git dirty-worktree checks, cross-script references, and writes full audit logs to `operations.db`.
 
 ## 4. Diagnose Bloat On Demand
 - Call MCP tool `inspect_reclaimable_bloat` (or run `"{exe_str}" scan --rings all --json`) to inspect five-ring storage usage (`agent_state`, `agent_sprawl`, `pattern_and_caches`, `model_hub`, `container_vhdx`) broken down by Restore-Cost Tier (`L0` / `L1` / `L2` / `L3`).
@@ -120,7 +120,7 @@ fn check_mcp_configured(cfg_path: &Path) -> bool {
     let Ok(raw) = fs::read_to_string(cfg_path) else {
         return false;
     };
-    raw.contains("agentvault") && raw.contains("\"mcp\"") || raw.contains("[mcp_servers.agentvault]")
+    raw.contains("diskwarden") && raw.contains("\"mcp\"") || raw.contains("[mcp_servers.diskwarden]")
 }
 
 /// 一键安装 Skill（可选同时非破坏性写入 MCP 配置）到指定或全部 AI 客户端
@@ -132,7 +132,7 @@ pub fn install_skills(
     let exe_path = exe_override
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_exe().ok())
-        .unwrap_or_else(|| PathBuf::from("agentvault.exe"));
+        .unwrap_or_else(|| PathBuf::from("diskwarden.exe"));
     let skill_md = render_disk_guardian_skill_md(&exe_path);
 
     let targets = list_skill_targets();
@@ -184,7 +184,7 @@ pub fn install_skills(
     outcomes
 }
 
-/// 非破坏性向 JSON (`mcp.json` / `.claude.json`) 或 Codex `config.toml` 追加 `agentvault` MCP server 条目
+/// 非破坏性向 JSON (`mcp.json` / `.claude.json`) 或 Codex `config.toml` 追加 `diskwarden` MCP server 条目
 pub fn merge_mcp_config(cfg_path: &Path, exe_path: &Path) -> Result<String, String> {
     if let Some(parent) = cfg_path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -197,12 +197,12 @@ pub fn merge_mcp_config(cfg_path: &Path, exe_path: &Path) -> Result<String, Stri
 
     if ext == "toml" {
         let existing = fs::read_to_string(cfg_path).unwrap_or_default();
-        if existing.contains("[mcp_servers.agentvault]") {
-            return Ok(format!("{} 已配置 agentvault MCP", cfg_path.display()));
+        if existing.contains("[mcp_servers.diskwarden]") {
+            return Ok(format!("{} 已配置 diskwarden MCP", cfg_path.display()));
         }
         let exe_escaped = exe_path.to_string_lossy().replace('\\', "\\\\");
         let snippet = format!(
-            "\n[mcp_servers.agentvault]\ncommand = \"{exe_escaped}\"\nargs = [\"mcp\"]\n"
+            "\n[mcp_servers.diskwarden]\ncommand = \"{exe_escaped}\"\nargs = [\"mcp\"]\n"
         );
         let merged = if existing.is_empty() {
             snippet.trim_start().to_string()
@@ -235,7 +235,7 @@ pub fn merge_mcp_config(cfg_path: &Path, exe_path: &Path) -> Result<String, Stri
         .as_object_mut()
         .ok_or_else(|| "mcpServers 字段非 JSON Object".to_string())?;
     servers_obj.insert(
-        "agentvault".into(),
+        "diskwarden".into(),
         serde_json::json!({
             "command": exe_path.to_string_lossy(),
             "args": ["mcp"]
@@ -251,7 +251,7 @@ pub fn merge_mcp_config(cfg_path: &Path, exe_path: &Path) -> Result<String, Stri
 pub fn render_mcp_json_snippet(exe_path: &Path) -> String {
     serde_json::to_string_pretty(&serde_json::json!({
         "mcpServers": {
-            "agentvault": {
+            "diskwarden": {
                 "command": exe_path.to_string_lossy(),
                 "args": ["mcp"]
             }

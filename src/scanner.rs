@@ -1,5 +1,5 @@
 use crate::adapters::{all_adapters, SubdirSpec, ToolAdapter};
-use crate::config::AgentVaultConfig;
+use crate::config::DiskWardenConfig;
 use crate::models::{AssetNode, ScanReport, SqliteHealth};
 use crate::platform_fs::{
     format_bytes, get_file_size_info, is_ntfs_compressed, is_reparse_point, walk_tree_visit,
@@ -229,11 +229,11 @@ fn hostname_label() -> String {
 }
 
 pub struct AssetScanner {
-    pub config: AgentVaultConfig,
+    pub config: DiskWardenConfig,
 }
 
 impl AssetScanner {
-    pub fn new(config: AgentVaultConfig) -> Self {
+    pub fn new(config: DiskWardenConfig) -> Self {
         Self { config }
     }
 

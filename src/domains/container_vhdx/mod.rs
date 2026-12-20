@@ -1,4 +1,4 @@
-use crate::config::AgentVaultConfig;
+use crate::config::DiskWardenConfig;
 use crate::domains::CleanupDomainProvider;
 use crate::foundation::discovery::DiscoveredEnvironment;
 use crate::foundation::executor::vhdx_compact::{
@@ -37,7 +37,7 @@ impl CleanupDomainProvider for ContainerVhdxDomain {
 
     fn scan(
         &self,
-        _config: &AgentVaultConfig,
+        _config: &DiskWardenConfig,
         _rules: &RulesConfig,
         env: &DiscoveredEnvironment,
         guard: &SafetyGuard,

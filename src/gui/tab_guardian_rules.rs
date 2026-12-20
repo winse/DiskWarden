@@ -5,13 +5,13 @@ use crate::foundation::executor::vhdx_compact::{enable_wsl_sparse_vhd, is_wsl_sp
 use crate::foundation::platform_fs::format_bytes;
 use crate::foundation::types::CustomRuleSpec;
 use crate::gui::theme_icons::*;
-use crate::gui::AgentVaultApp;
+use crate::gui::DiskWardenApp;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke,
 };
 use std::path::PathBuf;
 
-impl AgentVaultApp {
+impl DiskWardenApp {
     pub fn render_guardian_rules_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut run_guardian_dry = false;
         let mut run_guardian_live = false;
@@ -77,7 +77,7 @@ impl AgentVaultApp {
                     ui.horizontal_wrapped(|ui| {
                         sleek_checkbox(ui, &mut self.guardian_cfg.enabled, "启用应用内守护");
                         sleek_checkbox(ui, &mut self.guardian_cfg.auto_purge_l0, "自动直清 L0 零成本孤儿垃圾");
-                        sleek_checkbox(ui, &mut self.guardian_cfg.auto_trash_l1, "自动将过期 L1 移入同盘 .agentvault-trash");
+                        sleek_checkbox(ui, &mut self.guardian_cfg.auto_trash_l1, "自动将过期 L1 移入同盘 .diskwarden-trash");
                     });
                     ui.add_space(6.0);
 
@@ -172,7 +172,7 @@ impl AgentVaultApp {
                         });
                     });
                     ui.label(
-                        RichText::new("将 AgentVault 的 disk_guardian_status / register_scratch_lease / reclaim_completed_scratch / inspect_reclaimable_bloat 接入本机 AI 工具，让 AI 学会查水位、登记沙盒 TTL 与受控回收。")
+                        RichText::new("将 DiskWarden 的 disk_guardian_status / register_scratch_lease / reclaim_completed_scratch / inspect_reclaimable_bloat 接入本机 AI 工具，让 AI 学会查水位、登记沙盒 TTL 与受控回收。")
                             .color(TEXT_MUTED)
                             .size(11.5),
                     );
@@ -211,7 +211,7 @@ impl AgentVaultApp {
                     });
 
                     ui.add_space(8.0);
-                    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agentvault.exe"));
+                    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("diskwarden.exe"));
                     let snippet = render_mcp_json_snippet(&exe);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("通用 MCP 配置片段:").color(TEXT_SECONDARY).size(11.5));
@@ -221,7 +221,7 @@ impl AgentVaultApp {
                         {
                             ctx.copy_text(snippet.clone());
                             self.status_toast =
-                                Some(("已复制 AgentVault MCP JSON 配置到剪贴板".into(), ACCENT_EMERALD_TEXT));
+                                Some(("已复制 DiskWarden MCP JSON 配置到剪贴板".into(), ACCENT_EMERALD_TEXT));
                         }
                         let (sparse_on, _) = is_wsl_sparse_vhd_enabled();
                         if ui

@@ -1,4 +1,4 @@
-use crate::config::AgentVaultConfig;
+use crate::config::DiskWardenConfig;
 use crate::domains::RingRegistry;
 use crate::foundation::audit_store::AuditStore;
 use crate::foundation::executor::{CleanupExecutor, GovernanceExecRequest};
@@ -19,7 +19,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 /// 运行标准 JSON-RPC 2.0 over stdio MCP Server（兼容换行分隔 JSON 与 Content-Length 帧）
-pub fn run_mcp_stdio_server(config: AgentVaultConfig) -> i32 {
+pub fn run_mcp_stdio_server(config: DiskWardenConfig) -> i32 {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
@@ -79,7 +79,7 @@ fn read_next_jsonrpc_message<R: BufRead>(reader: &mut R) -> io::Result<Option<St
 }
 
 /// 单条 JSON-RPC 2.0 请求处理（公开便于自动化集成测试直接调用验证）
-pub fn handle_jsonrpc_line(raw: &str, config: &AgentVaultConfig) -> Option<Value> {
+pub fn handle_jsonrpc_line(raw: &str, config: &DiskWardenConfig) -> Option<Value> {
     let req: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(e) => {
@@ -108,10 +108,10 @@ pub fn handle_jsonrpc_line(raw: &str, config: &AgentVaultConfig) -> Option<Value
                 "tools": {}
             },
             "serverInfo": {
-                "name": "agentvault",
+                "name": "diskwarden",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "AgentVault Disk Guardian MCP Server: 在创建临时实验/构建目录前请查询 disk_guardian_status，并通过 register_scratch_lease 申报 TTL，任务结束调用 reclaim_completed_scratch 安全回收。"
+            "instructions": "DiskWarden MCP Server: 在创建临时实验/构建目录前请查询 disk_guardian_status，并通过 register_scratch_lease 申报 TTL，任务结束调用 reclaim_completed_scratch 安全回收。"
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": mcp_tool_definitions() })),
@@ -150,7 +150,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "register_scratch_lease",
-            "description": "为 AI Agent 创建的临时实验目录或 Git Worktree 登记 .agentvault.toml 沙盒租约：有效期内按 L3 保护，到期自动降级为 L1 同盘暂存回收，并自动保留 keep_deliverables 匹配文件。",
+            "description": "为 AI Agent 创建的临时实验目录或 Git Worktree 登记 .diskwarden.toml 沙盒租约：有效期内按 L3 保护，到期自动降级为 L1 同盘暂存回收，并自动保留 keep_deliverables 匹配文件。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -174,7 +174,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "reclaim_completed_scratch",
-            "description": "安全回收已完成的临时沙盒或构建目录（代替直接运行 rm -rf）。强制经过 AgentVault SafetyGuard 五维风控校验（活锁/Docker/Git脏状态/.agentvaultkeep/系统路径拒止），默认毫秒级移入同盘 .agentvault-trash 保留 48h 后悔期并审计落库。",
+            "description": "安全回收已完成的临时沙盒或构建目录（代替直接运行 rm -rf）。强制经过 DiskWarden SafetyGuard 五维风控校验（活锁/Docker/Git脏状态/.diskwardenkeep/系统路径拒止），默认毫秒级移入同盘 .diskwarden-trash 保留 48h 后悔期并审计落库。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -188,7 +188,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "force_expire_lease": {
                         "type": "boolean",
                         "default": true,
-                        "description": "当目录由 .agentvault.toml 租约登记且当前任务已完成时，允许提前结束租约回收（仍强制保留 keep_globs 且遵守进程/Docker/Git 锁）"
+                        "description": "当目录由 .diskwarden.toml 租约登记且当前任务已完成时，允许提前结束租约回收（仍强制保留 keep_globs 且遵守进程/Docker/Git 锁）"
                     },
                     "dry_run": { "type": "boolean", "default": false }
                 },
@@ -215,7 +215,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
     ]
 }
 
-fn dispatch_tool_call(name: &str, args: &Value, config: &AgentVaultConfig) -> Value {
+fn dispatch_tool_call(name: &str, args: &Value, config: &DiskWardenConfig) -> Value {
     match name {
         "disk_guardian_status" => tool_disk_guardian_status(config),
         "register_scratch_lease" => tool_register_scratch_lease(args),
@@ -225,7 +225,7 @@ fn dispatch_tool_call(name: &str, args: &Value, config: &AgentVaultConfig) -> Va
     }
 }
 
-fn tool_disk_guardian_status(config: &AgentVaultConfig) -> Value {
+fn tool_disk_guardian_status(config: &DiskWardenConfig) -> Value {
     let gcfg = config.load_guardian_config();
     let drives: Vec<DriveWatermarkStatus> = list_disk_drives()
         .iter()
@@ -328,7 +328,7 @@ fn tool_register_scratch_lease(args: &Value) -> Value {
     }
 }
 
-fn tool_reclaim_completed_scratch(args: &Value, config: &AgentVaultConfig) -> Value {
+fn tool_reclaim_completed_scratch(args: &Value, config: &DiskWardenConfig) -> Value {
     let Some(path_str) = args.get("path").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
         return mcp_error("缺少必填参数 path".into());
     };
@@ -365,7 +365,7 @@ fn tool_reclaim_completed_scratch(args: &Value, config: &AgentVaultConfig) -> Va
     let gcfg = config.load_guardian_config();
     let guard = SafetyGuard::capture(&rules, true);
 
-    // 强制全维度风控校验（含进程/句柄/Docker/Git脏状态/.agentvaultkeep/白名单）
+    // 强制全维度风控校验（含进程/句柄/Docker/Git脏状态/.diskwardenkeep/白名单）
     let (mut evidence, lease_keep, _) = guard.inspect_path(target, true, true);
     let has_lease = !matches!(inspect_sandbox_lease(target), LeaseStatus::None);
     if force_expire_lease && has_lease {
@@ -443,7 +443,7 @@ fn tool_reclaim_completed_scratch(args: &Value, config: &AgentVaultConfig) -> Va
     }))
 }
 
-fn tool_inspect_reclaimable_bloat(args: &Value, config: &AgentVaultConfig) -> Value {
+fn tool_inspect_reclaimable_bloat(args: &Value, config: &DiskWardenConfig) -> Value {
     let rules = config.load_rules();
     let gcfg = config.load_guardian_config();
     let filter: Option<Vec<RingKind>> = args.get("rings").and_then(|v| v.as_array()).map(|arr| {
@@ -557,7 +557,7 @@ pub fn is_forbidden_system_path(target: &Path) -> bool {
     false
 }
 
-/// 辅助函数：构造 `.agentvault.toml` 路径
+/// 辅助函数：构造 `.diskwarden.toml` 路径
 pub fn lease_file_path(dir: &Path) -> PathBuf {
-    dir.join(".agentvault.toml")
+    dir.join(".diskwarden.toml")
 }

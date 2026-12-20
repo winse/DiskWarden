@@ -10,16 +10,16 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const KEEP_MARKER_FILE: &str = ".agentvaultkeep";
-pub const LEASE_FILE: &str = ".agentvault.toml";
+pub const KEEP_MARKER_FILE: &str = ".diskwardenkeep";
+pub const LEASE_FILE: &str = ".diskwarden.toml";
 
-/// 检查目录（或其直接子级/祖先链内）是否存在 `.agentvaultkeep` 永久保护哨兵文件
+/// 检查目录（或其直接子级/祖先链内）是否存在 `.diskwardenkeep` 永久保护哨兵文件
 pub fn find_keep_marker(target: &Path) -> Option<PathBuf> {
     let direct = target.join(KEEP_MARKER_FILE);
     if direct.exists() {
         return Some(direct);
     }
-    // 向上检查 2 层祖先（避免父工作区挂了 .agentvaultkeep 时误删其子目录）
+    // 向上检查 2 层祖先（避免父工作区挂了 .diskwardenkeep 时误删其子目录）
     let mut cur = target.parent();
     for _ in 0..2 {
         let Some(p) = cur else {
@@ -49,7 +49,7 @@ pub enum LeaseStatus {
     },
 }
 
-/// 读取并评估目录下的 `.agentvault.toml` AI 沙盒租约
+/// 读取并评估目录下的 `.diskwarden.toml` AI 沙盒租约
 pub fn inspect_sandbox_lease(target: &Path) -> LeaseStatus {
     let lease_path = target.join(LEASE_FILE);
     if !lease_path.is_file() {
@@ -86,7 +86,7 @@ pub fn inspect_sandbox_lease(target: &Path) -> LeaseStatus {
     }
 }
 
-/// 在沙盒目录写入 `.agentvault.toml` 租约文件（供 MCP `register_scratch_lease` 与 CLI `lease` 调用）
+/// 在沙盒目录写入 `.diskwarden.toml` 租约文件（供 MCP `register_scratch_lease` 与 CLI `lease` 调用）
 pub fn write_sandbox_lease(dir: &Path, lease: &SandboxLease) -> std::io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let lease_path = dir.join(LEASE_FILE);

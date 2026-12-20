@@ -1,4 +1,4 @@
-use crate::config::AgentVaultConfig;
+use crate::config::DiskWardenConfig;
 use crate::domains::CleanupDomainProvider;
 use crate::foundation::discovery::DiscoveredEnvironment;
 use crate::foundation::guard::SafetyGuard;
@@ -35,7 +35,7 @@ impl CleanupDomainProvider for AgentStateDomain {
 
     fn scan(
         &self,
-        config: &AgentVaultConfig,
+        config: &DiskWardenConfig,
         _rules: &RulesConfig,
         _env: &DiscoveredEnvironment,
         guard: &SafetyGuard,

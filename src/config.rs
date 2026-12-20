@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 pub fn default_data_dir() -> PathBuf {
-    if let Ok(env_dir) = env::var("AGENTVAULT_DATA_DIR") {
+    if let Ok(env_dir) = env::var("DISKWARDEN_DATA_DIR") {
         let trimmed = env_dir.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
@@ -13,16 +13,16 @@ pub fn default_data_dir() -> PathBuf {
     }
     if cfg!(windows) {
         if let Ok(local) = env::var("LOCALAPPDATA") {
-            return PathBuf::from(local).join("AgentVault");
+            return PathBuf::from(local).join("DiskWarden");
         }
     }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(".agentvault")
+        .join(".diskwarden")
 }
 
 #[derive(Debug, Clone)]
-pub struct AgentVaultConfig {
+pub struct DiskWardenConfig {
     pub data_dir: PathBuf,
     pub quarantine_dir: Option<PathBuf>,
     pub tool_path_overrides: HashMap<String, PathBuf>,
@@ -32,11 +32,11 @@ pub struct AgentVaultConfig {
     pub vacuum_free_space_multiplier: f64,
 }
 
-impl Default for AgentVaultConfig {
+impl Default for DiskWardenConfig {
     fn default() -> Self {
         let data_dir = default_data_dir();
         let _ = fs::create_dir_all(&data_dir);
-        let quarantine_dir = env::var("AGENTVAULT_QUARANTINE_DIR")
+        let quarantine_dir = env::var("DISKWARDEN_QUARANTINE_DIR")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -53,7 +53,7 @@ impl Default for AgentVaultConfig {
     }
 }
 
-impl AgentVaultConfig {
+impl DiskWardenConfig {
     pub fn ensure_data_dir(&self) {
         let _ = fs::create_dir_all(&self.data_dir);
     }

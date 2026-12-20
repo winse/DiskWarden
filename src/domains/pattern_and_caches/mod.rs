@@ -1,4 +1,4 @@
-use crate::config::AgentVaultConfig;
+use crate::config::DiskWardenConfig;
 use crate::domains::CleanupDomainProvider;
 use crate::foundation::discovery::DiscoveredEnvironment;
 use crate::foundation::executor::retain_trimmer::plan_retain_latest_n;
@@ -42,7 +42,7 @@ impl CleanupDomainProvider for PatternAndCachesDomain {
 
     fn scan(
         &self,
-        _config: &AgentVaultConfig,
+        _config: &DiskWardenConfig,
         rules: &RulesConfig,
         env: &DiscoveredEnvironment,
         guard: &SafetyGuard,

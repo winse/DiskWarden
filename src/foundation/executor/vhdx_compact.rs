@@ -118,7 +118,7 @@ pub fn enable_wsl_sparse_vhd() -> Result<String, String> {
     ))
 }
 
-/// 普通权限主进程调用：按需单次 UAC 提权执行 `agentvault.exe internal-compact-vhdx`，等待结果文件回传
+/// 普通权限主进程调用：按需单次 UAC 提权执行 `diskwarden.exe internal-compact-vhdx`，等待结果文件回传
 pub fn request_elevated_vhdx_compact(
     vhdx_path: &Path,
     dry_run: bool,
@@ -145,7 +145,7 @@ pub fn request_elevated_vhdx_compact(
     }
 
     let tmp_res = std::env::temp_dir().join(format!(
-        "agentvault-vhdx-res-{}.json",
+        "diskwarden-vhdx-res-{}.json",
         &Uuid::new_v4().simple().to_string()[..10]
     ));
     let args = format!(
@@ -239,7 +239,7 @@ pub fn run_internal_compact_vhdx(vhdx_path: &Path, result_file: Option<&Path>) -
 
 fn run_diskpart_compact(vhdx_path: &Path) -> Result<String, String> {
     let script_path = std::env::temp_dir().join(format!(
-        "agentvault-diskpart-{}.txt",
+        "diskwarden-diskpart-{}.txt",
         &Uuid::new_v4().simple().to_string()[..8]
     ));
     let script = format!(

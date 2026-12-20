@@ -4,7 +4,7 @@ pub mod container_vhdx;
 pub mod model_hub;
 pub mod pattern_and_caches;
 
-use crate::config::AgentVaultConfig;
+use crate::config::DiskWardenConfig;
 use crate::domains::agent_sprawl::AgentSprawlDomain;
 use crate::domains::agent_state::AgentStateDomain;
 use crate::domains::container_vhdx::ContainerVhdxDomain;
@@ -28,7 +28,7 @@ pub trait CleanupDomainProvider: Send + Sync {
 
     fn scan(
         &self,
-        config: &AgentVaultConfig,
+        config: &DiskWardenConfig,
         rules: &RulesConfig,
         env: &DiscoveredEnvironment,
         guard: &SafetyGuard,
@@ -62,7 +62,7 @@ impl RingRegistry {
 
     pub fn scan_rings(
         &self,
-        config: &AgentVaultConfig,
+        config: &DiskWardenConfig,
         rules: &RulesConfig,
         guardian_cfg: &GuardianConfig,
         ring_filter: Option<&[RingKind]>,
@@ -77,7 +77,7 @@ impl RingRegistry {
     /// 流式并发扫描五环：每完成一个环立刻回调 `on_ring_done`，最后返回完整汇总报告（让 GUI 首屏秒级出数）
     pub fn scan_rings_progressive<F>(
         &self,
-        config: &AgentVaultConfig,
+        config: &DiskWardenConfig,
         rules: &RulesConfig,
         guardian_cfg: &GuardianConfig,
         ring_filter: Option<&[RingKind]>,
@@ -125,7 +125,7 @@ impl RingRegistry {
     #[allow(clippy::too_many_arguments)]
     pub fn scan_rings_with_ctx(
         &self,
-        config: &AgentVaultConfig,
+        config: &DiskWardenConfig,
         rules: &RulesConfig,
         guardian_cfg: &GuardianConfig,
         env_info: &DiscoveredEnvironment,

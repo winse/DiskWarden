@@ -287,15 +287,24 @@ pub fn build_app_icon() -> egui::IconData {
             let mut cg = 99.0 + (185.0 - 99.0) * t;
             let mut cb = 235.0 + (129.0 - 235.0) * t;
 
+            // Crisp geometric white shield + warden 'W' / disk-ring emblem
             let nx = (fx - s * 0.5) / (s * 0.5);
             let ny = (fy - s * 0.5) / (s * 0.5);
-            let roof_y = -0.38 + nx.abs() * 0.95;
-            let on_roof = nx.abs() <= 0.52 && (ny - roof_y).abs() <= 0.105;
-            let on_bar = nx.abs() <= 0.28 && (ny - 0.14).abs() <= 0.08;
-            let v_y = 0.52 - nx.abs() * 0.72;
-            let on_v = nx.abs() <= 0.34 && ny >= 0.25 && (ny - v_y).abs() <= 0.085;
+            let ax = nx.abs();
+            // Shield outline: arched top + tapered bottom tip
+            let top_y = -0.56 + ax * 0.22;
+            let bot_y = 0.62 - ax * 1.08;
+            let in_shield = ax <= 0.56 && ny >= top_y && ny <= bot_y;
+            let on_shield_border = in_shield
+                && (ax >= 0.44 || (ny - top_y) <= 0.11 || (bot_y - ny) <= 0.12);
+            // Inner crisp geometric 'W' warden crest
+            let w_arm = (ny - (-0.18 + (ax - 0.26).abs() * 1.45)).abs() <= 0.085
+                && ax <= 0.34
+                && ny >= -0.22
+                && ny <= 0.26;
+            let w_center_peak = ax <= 0.11 && (ny - (-0.06 + ax * 1.45)).abs() <= 0.085;
 
-            if on_roof || on_bar || on_v {
+            if on_shield_border || w_arm || w_center_peak {
                 cr = 250.0;
                 cg = 252.0;
                 cb = 255.0;

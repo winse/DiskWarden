@@ -1,6 +1,8 @@
 # AgentVault v3.0 终版架构蓝图：AI 时代的磁盘守护工具（Disk Guardian for the AI Era）
 
-- **版本状态**：`/grill-me` 全分支对齐终版（待审阅确认后开工）
+> **更名说明**：v3.0 落地后项目已正式更名为 **DiskWarden（磁盘守望者 / `diskwarden.exe`）**，并全面启用全新数据目录 `%LOCALAPPDATA%\DiskWarden`、租约文件 `.diskwarden.toml`、保护哨兵 `.diskwardenkeep`、同盘暂存 `.diskwarden-trash` 与 `diskwarden` Skill / MCP 标识。
+
+- **版本状态**：已落地并更名为 `DiskWarden v3.0`
 - **更新日期**：2026-12-20
 - **目标仓库**：`E:\winsegit\AgentVault`
 - **交付形态**：**单文件纯绿色便携 Rust 原生程序 `agentvault.exe`**（内置暗色 `egui` 桌面工作台 + 结构化 CLI + 应用内水位/定时守护引擎 + 标准 `stdio` MCP Server + Skill 导出器，零外部运行时、零注册表自启污染、平时普通权限无弹窗启动）

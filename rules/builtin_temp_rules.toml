@@ -1,5 +1,5 @@
-# AgentVault v3.0 内置 %TEMP% 孤儿规则包
-# 用户可在 %LOCALAPPDATA%\AgentVault\rules.toml 中覆盖或新增自定义规则
+# DiskWarden v3.0 内置 %TEMP% 孤儿规则包
+# 用户可在 %LOCALAPPDATA%\DiskWarden\rules.toml 中覆盖或新增自定义规则
 
 [[temp_rules]]
 id = "temp_flutter_tools"
@@ -27,7 +27,7 @@ description = "Java/Gradle 测试与 JVM 性能计数器临时文件，退出后
 id = "temp_foundry_codex_smoke"
 name = "Agent 冒烟与索引临时沙盒"
 enabled = true
-globs = ["foundry-rm-smoke-*", "foundry-mcp-tools*", "codex-index-*", "agentvault-tmp-*"]
+globs = ["foundry-rm-smoke-*", "foundry-mcp-tools*", "codex-index-*", "diskwarden-tmp-*"]
 min_age_hours = 4
 restore_cost = "L0"
 action = "fast_purge"

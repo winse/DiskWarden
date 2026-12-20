@@ -69,12 +69,12 @@ impl SafetyGuard {
         let mut extra_keep_globs = Vec::new();
         let mut lease_override_tier = None;
 
-        // 1. .agentvaultkeep 永久哨兵
+        // 1. .diskwardenkeep 永久哨兵
         if let Some(marker) = find_keep_marker(target) {
             evidence.push(LockEvidence {
                 kind: LockKind::KeepMarker,
                 is_hard_blocker: true,
-                summary: "含 .agentvaultkeep 永久保护标记".into(),
+                summary: "含 .diskwardenkeep 永久保护标记".into(),
                 detail: format!("检测到保护标记文件 {}，禁止自动或批量删除。", marker.display()),
                 pid: None,
                 parent_pid: None,
@@ -89,7 +89,7 @@ impl SafetyGuard {
             });
         }
 
-        // 2. .agentvault.toml AI 沙盒租约
+        // 2. .diskwarden.toml AI 沙盒租约
         match inspect_sandbox_lease(target) {
             LeaseStatus::None => {}
             LeaseStatus::Active {

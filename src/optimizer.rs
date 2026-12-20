@@ -1,4 +1,4 @@
-use crate::config::AgentVaultConfig;
+use crate::config::DiskWardenConfig;
 use crate::diff_store::DiffStore;
 use crate::models::{DiffItem, DiffReport, OptimizationTarget, PreflightReport};
 use crate::platform_fs::{
@@ -48,14 +48,14 @@ impl fmt::Display for OptimizerError {
 impl std::error::Error for OptimizerError {}
 
 pub struct InPlaceOptimizer {
-    pub config: AgentVaultConfig,
+    pub config: DiskWardenConfig,
     pub guard: PreflightGuard,
     pub diff_store: DiffStore,
     compact_runner: CompactRunner,
 }
 
 impl InPlaceOptimizer {
-    pub fn new(config: AgentVaultConfig) -> Self {
+    pub fn new(config: DiskWardenConfig) -> Self {
         let guard = PreflightGuard::new(config.clone());
         let diff_store = DiffStore::new(config.history_db_path());
         Self {
@@ -67,7 +67,7 @@ impl InPlaceOptimizer {
     }
 
     pub fn with_components(
-        config: AgentVaultConfig,
+        config: DiskWardenConfig,
         guard: PreflightGuard,
         diff_store: DiffStore,
         compact_runner: Option<CompactRunner>,

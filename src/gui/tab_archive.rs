@@ -1,11 +1,11 @@
 use crate::archive::{ArchiveSearchEngine, ArchiveStore};
 use crate::foundation::platform_fs::format_bytes;
 use crate::gui::theme_icons::*;
-use crate::gui::AgentVaultApp;
+use crate::gui::DiskWardenApp;
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke};
 use std::fs;
 
-impl AgentVaultApp {
+impl DiskWardenApp {
     pub fn render_archive_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut trigger_search = false;
         Frame::new()

@@ -1,30 +1,30 @@
-use agentvault::agent_bridge::mcp_stdio::handle_jsonrpc_line;
-use agentvault::agent_bridge::skill_exporter::{merge_mcp_config, render_disk_guardian_skill_md};
-use agentvault::config::AgentVaultConfig;
-use agentvault::domains::agent_sprawl::scan_git_worktrees;
-use agentvault::domains::agent_state::scan_cursor_zombie_workspaces;
-use agentvault::domains::model_hub::ModelHubDomain;
-use agentvault::domains::pattern_and_caches::PatternAndCachesDomain;
-use agentvault::domains::CleanupDomainProvider;
-use agentvault::foundation::audit_store::AuditStore;
-use agentvault::foundation::discovery::{DiscoveredEnvironment, ModelHubLocation};
-use agentvault::foundation::executor::same_vol_trash::{
+use diskwarden::agent_bridge::mcp_stdio::handle_jsonrpc_line;
+use diskwarden::agent_bridge::skill_exporter::{merge_mcp_config, render_disk_guardian_skill_md};
+use diskwarden::config::DiskWardenConfig;
+use diskwarden::domains::agent_sprawl::scan_git_worktrees;
+use diskwarden::domains::agent_state::scan_cursor_zombie_workspaces;
+use diskwarden::domains::model_hub::ModelHubDomain;
+use diskwarden::domains::pattern_and_caches::PatternAndCachesDomain;
+use diskwarden::domains::CleanupDomainProvider;
+use diskwarden::foundation::audit_store::AuditStore;
+use diskwarden::foundation::discovery::{DiscoveredEnvironment, ModelHubLocation};
+use diskwarden::foundation::executor::same_vol_trash::{
     move_to_same_volume_trash, purge_expired_trash, restore_from_same_volume_trash,
 };
-use agentvault::foundation::executor::{CleanupExecutor, GovernanceExecRequest};
-use agentvault::foundation::fingerprint::are_already_hardlinked;
-use agentvault::foundation::guard::docker_mount::{
+use diskwarden::foundation::executor::{CleanupExecutor, GovernanceExecRequest};
+use diskwarden::foundation::fingerprint::are_already_hardlinked;
+use diskwarden::foundation::guard::docker_mount::{
     normalize_docker_host_path, parse_docker_inspect_mounts, DockerMountSnapshot,
 };
-use agentvault::foundation::guard::orphan_reaper::is_zombie_orphan_process;
-use agentvault::foundation::guard::process_lock::{ProcessRecord, ProcessSnapshot};
-use agentvault::foundation::guard::ref_and_lease::{
+use diskwarden::foundation::guard::orphan_reaper::is_zombie_orphan_process;
+use diskwarden::foundation::guard::process_lock::{ProcessRecord, ProcessSnapshot};
+use diskwarden::foundation::guard::ref_and_lease::{
     write_sandbox_lease, CrossRefIndex, KEEP_MARKER_FILE,
 };
-use agentvault::foundation::guard::SafetyGuard;
-use agentvault::foundation::guardian::InAppGuardian;
-use agentvault::foundation::scanner::now_unix_secs;
-use agentvault::foundation::types::{
+use diskwarden::foundation::guard::SafetyGuard;
+use diskwarden::foundation::guardian::InAppGuardian;
+use diskwarden::foundation::scanner::now_unix_secs;
+use diskwarden::foundation::types::{
     GovernanceAction, GovernanceNode, GuardianConfig, LockKind, RestoreCostTier, RingKind,
     RulesConfig, SandboxLease, ThermalTier,
 };
@@ -38,10 +38,10 @@ use std::thread;
 use std::time::Duration as StdDuration;
 use tempfile::TempDir;
 
-fn test_config(base: &Path) -> AgentVaultConfig {
+fn test_config(base: &Path) -> DiskWardenConfig {
     let data_dir = base.join("av_data");
     fs::create_dir_all(&data_dir).unwrap();
-    AgentVaultConfig {
+    DiskWardenConfig {
         data_dir,
         quarantine_dir: Some(base.join("av_quarantine")),
         ..Default::default()
@@ -334,7 +334,7 @@ fn test_v3_safety_guard_path_lock_orphan_docker_cross_ref_and_lease() {
         .iter()
         .any(|e| e.kind == LockKind::OrphanProcess && e.is_orphan_reapable && e.pid == Some(47776)));
 
-    // .agentvaultkeep 与白名单均硬阻断
+    // .diskwardenkeep 与白名单均硬阻断
     let (ev_keep, _, _) = guard.inspect_path(&keep_dir, false, false);
     assert!(ev_keep.iter().any(|e| e.kind == LockKind::KeepMarker && e.is_hard_blocker));
 
@@ -417,8 +417,8 @@ fn test_v3_git_worktree_dirty_protection_and_cursor_zombie_workspace() {
         );
     };
     run_git(&main_repo, &["init", "-b", "main"]);
-    run_git(&main_repo, &["config", "user.email", "test@agentvault.dev"]);
-    run_git(&main_repo, &["config", "user.name", "AgentVault Test"]);
+    run_git(&main_repo, &["config", "user.email", "test@diskwarden.dev"]);
+    run_git(&main_repo, &["config", "user.name", "DiskWarden Test"]);
     fs::write(main_repo.join("README.md"), "hello\n").unwrap();
     run_git(&main_repo, &["add", "."]);
     run_git(&main_repo, &["commit", "-m", "init"]);
@@ -662,7 +662,7 @@ fn test_v3_in_app_guardian_tier_contract_and_mcp_stdio_and_skill_merge() {
         &cfg,
     )
     .unwrap();
-    assert_eq!(init_resp["result"]["serverInfo"]["name"], "agentvault");
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "diskwarden");
 
     let list_resp = handle_jsonrpc_line(
         &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}).to_string(),
@@ -703,7 +703,7 @@ fn test_v3_in_app_guardian_tier_contract_and_mcp_stdio_and_skill_merge() {
     )
     .unwrap();
     assert_eq!(lease_resp["result"]["isError"], false);
-    assert!(mcp_scratch.join(".agentvault.toml").is_file());
+    assert!(mcp_scratch.join(".diskwarden.toml").is_file());
 
     // 通过 MCP 安全回收：应保留 report.md 并把 temp_dump.bin 移入同盘暂存区
     let reclaim_resp = handle_jsonrpc_line(
@@ -725,7 +725,7 @@ fn test_v3_in_app_guardian_tier_contract_and_mcp_stdio_and_skill_merge() {
     assert!(mcp_scratch.join("report.md").is_file(), "MCP 回收必须保留 keep_deliverables");
     assert!(!mcp_scratch.join("temp_dump.bin").exists());
 
-    // 验证 MCP 严格拒止系统目录与 .agentvaultkeep 目录
+    // 验证 MCP 严格拒止系统目录与 .diskwardenkeep 目录
     let sys_block = handle_jsonrpc_line(
         &json!({
             "jsonrpc":"2.0","id":6,"method":"tools/call",
@@ -738,15 +738,15 @@ fn test_v3_in_app_guardian_tier_contract_and_mcp_stdio_and_skill_merge() {
     assert_eq!(sys_block["result"]["isError"], true);
 
     // 3. 验证 Skill 渲染与非破坏性 JSON/TOML MCP 配置合并
-    let md = render_disk_guardian_skill_md(Path::new(r"E:\tools\agentvault.exe"));
+    let md = render_disk_guardian_skill_md(Path::new(r"E:\tools\diskwarden.exe"));
     assert!(md.contains("register_scratch_lease"));
     assert!(md.contains("reclaim_completed_scratch"));
 
     let mock_mcp_json = tmp.path().join("mcp.json");
     fs::write(&mock_mcp_json, r#"{"mcpServers":{"existing":{"command":"foo"}}}"#).unwrap();
-    merge_mcp_config(&mock_mcp_json, Path::new(r"E:\tools\agentvault.exe")).unwrap();
+    merge_mcp_config(&mock_mcp_json, Path::new(r"E:\tools\diskwarden.exe")).unwrap();
     let merged: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&mock_mcp_json).unwrap()).unwrap();
     assert!(merged["mcpServers"]["existing"].is_object());
-    assert_eq!(merged["mcpServers"]["agentvault"]["args"][0], "mcp");
+    assert_eq!(merged["mcpServers"]["diskwarden"]["args"][0], "mcp");
 }

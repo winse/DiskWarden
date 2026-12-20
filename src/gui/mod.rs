@@ -7,7 +7,7 @@ pub mod theme_icons;
 
 use crate::agent_bridge::skill_exporter::{list_skill_targets, AgentSkillTarget};
 use crate::archive::{ArchiveSearchEngine, ArchiveStore, ArchiveSyncEngine};
-use crate::config::AgentVaultConfig;
+use crate::config::DiskWardenConfig;
 use crate::domains::RingRegistry;
 use crate::foundation::audit_store::{AuditStore, GuardianRunRecord, TrashEntryRecord};
 use crate::foundation::executor::same_vol_trash::{
@@ -72,8 +72,8 @@ pub enum BgEvent {
     SessionDetailLoaded(Option<SessionDetail>),
 }
 
-pub struct AgentVaultApp {
-    pub config: AgentVaultConfig,
+pub struct DiskWardenApp {
+    pub config: DiskWardenConfig,
     pub rules_cfg: RulesConfig,
     pub guardian_cfg: GuardianConfig,
     pub tx: Sender<BgEvent>,
@@ -131,15 +131,15 @@ pub struct AgentVaultApp {
     pub sync_status_text: String,
 }
 
-impl Drop for AgentVaultApp {
+impl Drop for DiskWardenApp {
     fn drop(&mut self) {
         // 窗口退出时优雅终止纯绿色应用内守护线程，零后台残留
         self.guardian_stop.store(true, Ordering::Relaxed);
     }
 }
 
-impl AgentVaultApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, config: AgentVaultConfig) -> Self {
+impl DiskWardenApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, config: DiskWardenConfig) -> Self {
         setup_chinese_fonts(&cc.egui_ctx);
         setup_theme(&cc.egui_ctx);
 
@@ -150,7 +150,7 @@ impl AgentVaultApp {
         );
         let logo_tex = cc
             .egui_ctx
-            .load_texture("av_logo_v3", img, egui::TextureOptions::LINEAR);
+            .load_texture("dw_logo_v3", img, egui::TextureOptions::LINEAR);
 
         let rules_cfg = config.load_rules();
         let guardian_cfg = config.load_guardian_config();
@@ -865,7 +865,7 @@ impl AgentVaultApp {
     }
 }
 
-impl eframe::App for AgentVaultApp {
+impl eframe::App for DiskWardenApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.titlebar_styled {
             self.titlebar_styled = apply_windows_dark_titlebar();
@@ -887,12 +887,12 @@ impl eframe::App for AgentVaultApp {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("AgentVault")
+                                RichText::new("DiskWarden")
                                     .size(18.0)
                                     .strong()
                                     .color(Color32::WHITE),
                             );
-                            draw_pill(ui, "v3.0 · Disk Guardian", ACCENT_BLUE_BG, ACCENT_BLUE_TEXT);
+                            draw_pill(ui, "v3.0 · 磁盘守望者", ACCENT_BLUE_BG, ACCENT_BLUE_TEXT);
                             let any_crit = self
                                 .drives
                                 .iter()
@@ -1100,10 +1100,10 @@ impl eframe::App for AgentVaultApp {
     }
 }
 
-pub fn run_gui(config: AgentVaultConfig) -> i32 {
+pub fn run_gui(config: DiskWardenConfig) -> i32 {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("AgentVault v3.0 — AI 时代的磁盘守护工具 (Disk Guardian)")
+            .with_title("DiskWarden v3.0 — 磁盘守望者 · AI 时代五环磁盘守护工具")
             .with_icon(Arc::new(build_app_icon()))
             .with_inner_size([1380.0, 880.0])
             .with_min_inner_size([1000.0, 660.0]),
@@ -1111,9 +1111,9 @@ pub fn run_gui(config: AgentVaultConfig) -> i32 {
     };
 
     match eframe::run_native(
-        "AgentVault",
+        "DiskWarden",
         options,
-        Box::new(move |cc| Ok(Box::new(AgentVaultApp::new(cc, config)))),
+        Box::new(move |cc| Ok(Box::new(DiskWardenApp::new(cc, config)))),
     ) {
         Ok(()) => 0,
         Err(e) => {

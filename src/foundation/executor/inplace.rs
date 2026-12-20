@@ -1,11 +1,11 @@
-use crate::config::AgentVaultConfig;
+use crate::config::DiskWardenConfig;
 use crate::models::{DiffReport, OptimizationTarget};
 use crate::optimizer::InPlaceOptimizer;
 use std::path::Path;
 
 /// 原地 NTFS 透明压缩 / 解压 与 SQLite VACUUM 执行桥接
 pub fn run_ntfs_compress(
-    config: &AgentVaultConfig,
+    config: &DiskWardenConfig,
     tool_id: &str,
     path: &Path,
     dry_run: bool,
@@ -25,7 +25,7 @@ pub fn run_ntfs_compress(
 }
 
 pub fn run_sqlite_vacuum(
-    config: &AgentVaultConfig,
+    config: &DiskWardenConfig,
     tool_id: &str,
     path: &Path,
     dry_run: bool,

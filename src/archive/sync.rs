@@ -1,18 +1,18 @@
 use crate::adapters::all_adapters;
 use crate::archive::store::ArchiveStore;
-use crate::config::AgentVaultConfig;
+use crate::config::DiskWardenConfig;
 use crate::models::SyncSummary;
 use chrono::Utc;
 use std::fs;
 use std::time::{Instant, UNIX_EPOCH};
 
 pub struct ArchiveSyncEngine {
-    pub config: AgentVaultConfig,
+    pub config: DiskWardenConfig,
     pub store: ArchiveStore,
 }
 
 impl ArchiveSyncEngine {
-    pub fn new(config: AgentVaultConfig) -> Self {
+    pub fn new(config: DiskWardenConfig) -> Self {
         let store = ArchiveStore::new(config.archive_db_path());
         Self { config, store }
     }

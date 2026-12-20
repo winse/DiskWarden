@@ -1,11 +1,11 @@
-use crate::config::AgentVaultConfig;
+use crate::config::DiskWardenConfig;
 use crate::models::{DiffReport, OptimizationTarget};
 use crate::optimizer::InPlaceOptimizer;
 use std::path::Path;
 
 /// 复用经 v2 完整集成测试验证的跨盘隔离与 NTFS Junction 迁移/回迁能力
 pub fn run_safe_quarantine(
-    config: &AgentVaultConfig,
+    config: &DiskWardenConfig,
     tool_id: &str,
     path: &Path,
     destination: Option<&str>,
@@ -27,7 +27,7 @@ pub fn run_safe_quarantine(
 }
 
 pub fn run_relocate_junction(
-    config: &AgentVaultConfig,
+    config: &DiskWardenConfig,
     tool_id: &str,
     path: &Path,
     destination: &str,

@@ -3,7 +3,7 @@ use crate::agent_bridge::skill_exporter::{
     install_skills, list_skill_targets, render_disk_guardian_skill_md, render_mcp_json_snippet,
 };
 use crate::archive::{ArchiveSearchEngine, ArchiveStore, ArchiveSyncEngine};
-use crate::config::AgentVaultConfig;
+use crate::config::DiskWardenConfig;
 use crate::diff_store::DiffStore;
 use crate::domains::RingRegistry;
 use crate::foundation::audit_store::AuditStore;
@@ -32,16 +32,16 @@ use std::sync::Arc;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "agentvault",
+    name = "diskwarden",
     version,
-    about = "AgentVault v3.0 — AI 时代的纯 Rust 原生磁盘守护工具（五环治理 · 恢复成本四级自治 · 路径级风控 · 内置 MCP/Skill）"
+    about = "DiskWarden v3.0 — AI 时代的纯 Rust 原生磁盘守护工具（五环治理 · 恢复成本四级自治 · 路径级风控 · 内置 MCP/Skill）"
 )]
 pub struct Cli {
-    /// 自定义 AgentVault 数据目录（存 archive.db / operations.db / rules.toml / guardian.toml）
+    /// 自定义 DiskWarden 数据目录（存 archive.db / operations.db / rules.toml / guardian.toml）
     #[arg(long, global = true)]
     pub data_dir: Option<PathBuf>,
 
-    /// 自定义跨盘安全隔离区目录（如 E:\AgentVault-Storage\quarantine）
+    /// 自定义跨盘安全隔离区目录（如 E:\DiskWarden-Storage\quarantine）
     #[arg(long, global = true)]
     pub quarantine_dir: Option<PathBuf>,
 
@@ -114,13 +114,13 @@ pub enum Commands {
         cmd: RulesCommands,
     },
 
-    /// 管理 AI 沙盒租约 (.agentvault.toml) 与永久保护哨兵 (.agentvaultkeep)
+    /// 管理 AI 沙盒租约 (.diskwarden.toml) 与永久保护哨兵 (.diskwardenkeep)
     Lease {
         #[command(subcommand)]
         cmd: LeaseCommands,
     },
 
-    /// 管理各盘同盘暂存回收站 (.agentvault-trash)：列表 / 1 秒撤销还原 / 销毁
+    /// 管理各盘同盘暂存回收站 (.diskwarden-trash)：列表 / 1 秒撤销还原 / 销毁
     Trash {
         #[command(subcommand)]
         cmd: TrashCommands,
@@ -129,7 +129,7 @@ pub enum Commands {
     /// 启动标准 JSON-RPC 2.0 over stdio MCP Server（供 Codex / Claude Code / Cursor / Antigravity 调用）
     Mcp,
 
-    /// 导出或一键安装 AgentVault Disk Guardian Skill 与 MCP 配置到本机 AI 工具
+    /// 导出或一键安装 DiskWarden Skill 与 MCP 配置到本机 AI 工具
     Skill {
         #[command(subcommand)]
         cmd: SkillCommands,
@@ -202,7 +202,7 @@ pub enum RulesCommands {
         #[arg(long)]
         json: bool,
     },
-    /// 导出官方规则库到 %LOCALAPPDATA%\AgentVault\rules.toml 便于自定义编辑
+    /// 导出官方规则库到 %LOCALAPPDATA%\DiskWarden\rules.toml 便于自定义编辑
     Export {
         #[arg(long)]
         force: bool,
@@ -213,7 +213,7 @@ pub enum RulesCommands {
 
 #[derive(Subcommand, Debug)]
 pub enum LeaseCommands {
-    /// 为临时实验沙盒登记 .agentvault.toml 租约
+    /// 为临时实验沙盒登记 .diskwarden.toml 租约
     Register {
         #[arg(long)]
         path: PathBuf,
@@ -233,7 +233,7 @@ pub enum LeaseCommands {
         #[arg(long)]
         path: PathBuf,
     },
-    /// 在目录中写入 .agentvaultkeep 永久保护标记
+    /// 在目录中写入 .diskwardenkeep 永久保护标记
     Keep {
         #[arg(long)]
         path: PathBuf,
@@ -242,7 +242,7 @@ pub enum LeaseCommands {
 
 #[derive(Subcommand, Debug)]
 pub enum TrashCommands {
-    /// 列出各盘 .agentvault-trash 中的暂存记录
+    /// 列出各盘 .diskwarden-trash 中的暂存记录
     List {
         #[arg(long)]
         all: bool,
@@ -341,8 +341,8 @@ pub enum ArchiveCommands {
     },
 }
 
-pub fn build_config(cli: &Cli) -> AgentVaultConfig {
-    let mut cfg = AgentVaultConfig::default();
+pub fn build_config(cli: &Cli) -> DiskWardenConfig {
+    let mut cfg = DiskWardenConfig::default();
     if let Some(d) = &cli.data_dir {
         cfg.data_dir = d.clone();
         cfg.ensure_data_dir();
@@ -393,7 +393,7 @@ pub fn run_cli(cli: Cli) -> i32 {
                     serde_json::to_string_pretty(&drives).unwrap_or_else(|_| "[]".into())
                 );
             } else {
-                println!("=== AgentVault v3 本机磁盘分区余量与水位 ===");
+                println!("=== DiskWarden v3 本机磁盘分区余量与水位 ===");
                 for d in drives {
                     println!(
                         "  {:<4} 总计 {:>10} | 可用 {:>10} | 已用 {:>5.1}% | [{}]",
@@ -495,7 +495,7 @@ pub fn run_cli(cli: Cli) -> i32 {
                     );
                 } else {
                     println!(
-                        "=== AgentVault 应用内守护状态 (累计静默释放 {}) ===",
+                        "=== DiskWarden 应用内守护状态 (累计静默释放 {}) ===",
                         format_bytes(total_freed)
                     );
                     for d in drives {
@@ -517,7 +517,7 @@ pub fn run_cli(cli: Cli) -> i32 {
 
             if daemon {
                 println!(
-                    "AgentVault 应用内水位守护已启动（每 {}s 轮询磁盘水位，每 {} 分钟定时巡检，纯绿色无注册表驻留，按 Ctrl+C 停止）...",
+                    "DiskWarden 应用内水位守护已启动（每 {}s 轮询磁盘水位，每 {} 分钟定时巡检，纯绿色无注册表驻留，按 Ctrl+C 停止）...",
                     guardian.guardian_cfg.watermark_poll_seconds,
                     guardian.guardian_cfg.sweep_interval_minutes
                 );
@@ -568,7 +568,7 @@ pub fn run_cli(cli: Cli) -> i32 {
                     serde_json::to_string_pretty(&rec).unwrap_or_else(|_| "{}".into())
                 );
             } else {
-                println!("=== AgentVault 守护巡检完成 ===");
+                println!("=== DiskWarden 守护巡检完成 ===");
                 println!("{}", rec.summary);
             }
             0
@@ -583,7 +583,7 @@ pub fn run_cli(cli: Cli) -> i32 {
                         serde_json::to_string_pretty(&rules).unwrap_or_else(|_| "{}".into())
                     );
                 } else {
-                    println!("=== AgentVault 规则库 ({}) ===", cfg.rules_path().display());
+                    println!("=== DiskWarden 规则库 ({}) ===", cfg.rules_path().display());
                     println!(
                         "TEMP 规则: {} 条 | 保留最新 N 项规则: {} 条 | 工程产物规则: {} 条 | 沙盒根: {} 个 | 自定义规则: {} 条",
                         rules.temp_rules.len(),
@@ -677,7 +677,7 @@ pub fn run_cli(cli: Cli) -> i32 {
                 match inspect_sandbox_lease(&path) {
                     LeaseStatus::None => {
                         println!(
-                            "路径 {} 无 .agentvault.toml 租约 (永久保护标记 .agentvaultkeep: {})",
+                            "路径 {} 无 .diskwarden.toml 租约 (永久保护标记 .diskwardenkeep: {})",
                             path.display(),
                             if keep { "存在" } else { "无" }
                         );
@@ -718,7 +718,7 @@ pub fn run_cli(cli: Cli) -> i32 {
                 if let Err(e) = fs::create_dir_all(&path).and_then(|_| {
                     fs::write(
                         &marker,
-                        format!("# Protected by AgentVault on {}\n", Utc::now().to_rfc3339()),
+                        format!("# Protected by DiskWarden on {}\n", Utc::now().to_rfc3339()),
                     )
                 }) {
                     eprintln!("写入保护标记失败: {e}");
@@ -740,9 +740,9 @@ pub fn run_cli(cli: Cli) -> i32 {
                             serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".into())
                         );
                     } else if entries.is_empty() {
-                        println!("同盘 .agentvault-trash 暂存区为空。");
+                        println!("同盘 .diskwarden-trash 暂存区为空。");
                     } else {
-                        println!("=== 同盘暂存回收站 (.agentvault-trash) ===");
+                        println!("=== 同盘暂存回收站 (.diskwarden-trash) ===");
                         for e in entries {
                             println!(
                                 "  [{}] {} | {} | {} | 到期 {} | 原路径 {}",
@@ -843,7 +843,7 @@ pub fn run_cli(cli: Cli) -> i32 {
                 0
             }
             SkillCommands::Print => {
-                let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agentvault.exe"));
+                let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("diskwarden.exe"));
                 println!("{}", render_disk_guardian_skill_md(&exe));
                 println!("\n=== 通用 MCP JSON 配置片段 ===\n{}", render_mcp_json_snippet(&exe));
                 0
@@ -1087,7 +1087,7 @@ pub fn run_cli(cli: Cli) -> i32 {
 
 fn print_v3_report(report: &crate::foundation::types::FullGovernanceReport) {
     println!(
-        "=== AgentVault v3.0 五环磁盘守护全景报告 ({} · 耗时 {:.2}s) ===",
+        "=== DiskWarden v3.0 五环磁盘守护全景报告 ({} · 耗时 {:.2}s) ===",
         report.platform, report.duration_seconds
     );
     println!(
@@ -1154,7 +1154,7 @@ fn print_v3_report(report: &crate::foundation::types::FullGovernanceReport) {
 
 fn print_v2_report(report: &crate::models::ScanReport) {
     println!(
-        "=== AgentVault AI 客户端资产盘点报告 ({} · 耗时 {:.2}s) ===",
+        "=== DiskWarden AI 客户端资产盘点报告 ({} · 耗时 {:.2}s) ===",
         report.platform, report.duration_seconds
     );
     println!(

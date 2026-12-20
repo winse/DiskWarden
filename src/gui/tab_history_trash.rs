@@ -1,9 +1,9 @@
 use crate::foundation::platform_fs::{format_bytes, format_bytes_signed};
 use crate::gui::theme_icons::*;
-use crate::gui::AgentVaultApp;
+use crate::gui::DiskWardenApp;
 use eframe::egui::{self, Align, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke};
 
-impl AgentVaultApp {
+impl DiskWardenApp {
     pub fn render_history_trash_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut restore_trash_id: Option<String> = None;
         let mut purge_trash_id: Option<String> = None;
@@ -13,7 +13,7 @@ impl AgentVaultApp {
 
         ScrollArea::vertical().id_salt("history_trash_scroll").show(ui, |ui| {
             // ================================================================
-            // Section 1: 各盘同盘暂存回收站 (.agentvault-trash)
+            // Section 1: 各盘同盘暂存回收站 (.diskwarden-trash)
             // ================================================================
             Frame::new()
                 .fill(BG_CARD)
@@ -25,7 +25,7 @@ impl AgentVaultApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!(
-                                "各盘同盘暂存回收站 (.agentvault-trash · {} 项待决)",
+                                "各盘同盘暂存回收站 (.diskwarden-trash · {} 项待决)",
                                 self.trash_entries.len()
                             ))
                             .size(14.0)
@@ -64,7 +64,7 @@ impl AgentVaultApp {
 
                     if self.trash_entries.is_empty() {
                         ui.label(
-                            RichText::new("当前所有分区 .agentvault-trash 暂存区均为空。")
+                            RichText::new("当前所有分区 .diskwarden-trash 暂存区均为空。")
                                 .color(TEXT_SECONDARY)
                                 .size(12.0),
                         );

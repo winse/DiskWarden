@@ -83,7 +83,7 @@ impl fmt::Display for RingKind {
 pub enum RestoreCostTier {
     /// L0：零恢复成本（纯孤儿垃圾）—— 允许应用内自动守护 fast_purge 极速直删
     L0,
-    /// L1：低恢复成本（可瞬时回滚沙盒）—— 允许自动守护移入同盘 .agentvault-trash 暂存区
+    /// L1：低恢复成本（可瞬时回滚沙盒）—— 允许自动守护移入同盘 .diskwarden-trash 暂存区
     L1,
     /// L2：中/高重建成本（重下载/重编译/需停服务）—— 绝不自动动刀，仅提醒与手动执行
     L2,
@@ -445,7 +445,7 @@ pub struct FullGovernanceReport {
 }
 
 // ============================================================================
-// 规则库与守护策略配置结构 (rules.toml / guardian.toml / .agentvault.toml)
+// 规则库与守护策略配置结构 (rules.toml / guardian.toml / .diskwarden.toml)
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -651,7 +651,7 @@ pub struct GuardianConfig {
     /// 允许自动移入同盘暂存区 L1（低恢复成本过期沙盒）
     #[serde(default = "default_true")]
     pub auto_trash_l1: bool,
-    /// 同盘 .agentvault-trash 后悔期保留小时数（默认 48h）
+    /// 同盘 .diskwarden-trash 后悔期保留小时数（默认 48h）
     #[serde(default = "default_48")]
     pub trash_retention_hours: u64,
     /// 单次自动守护最大清理字节数熔断上限（默认 50 GB）
@@ -679,7 +679,7 @@ impl Default for GuardianConfig {
     }
 }
 
-/// AI 申报的沙盒租约文件 (.agentvault.toml)
+/// AI 申报的沙盒租约文件 (.diskwarden.toml)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SandboxLease {
     #[serde(default = "default_1_u32")]

@@ -1,4 +1,4 @@
-# AgentVault v3.0 内置 Agent 并行派生沙盒与保护白名单配置
+# DiskWarden v3.0 内置 Agent 并行派生沙盒与保护白名单配置
 
 warm_hours = 24
 stale_days_l1 = 4
@@ -9,7 +9,7 @@ protected_globs = [
     "*DataHealth*",
     "*-plan.md",
     "*PLAN*.md",
-    "*.agentvaultkeep",
+    "*.diskwardenkeep",
 ]
 
 # 默认扫描的并行实验沙盒根（仅当实际存在时纳入扫描，并自动合并 AutoDiscovery 发现的路径）

@@ -15,7 +15,7 @@ const PROTECTED_PROCESS_DENYLIST: &[&str] = &[
     "dwm.exe",
     "explorer.exe",
     "taskmgr.exe",
-    "agentvault.exe",
+    "diskwarden.exe",
     "code.exe",
     "cursor.exe",
     "codex.exe",

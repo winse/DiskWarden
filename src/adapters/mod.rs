@@ -6,7 +6,7 @@ pub mod extensible;
 pub mod opencode;
 pub mod workbuddy;
 
-use crate::config::AgentVaultConfig;
+use crate::config::DiskWardenConfig;
 use crate::models::SessionRecord;
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::Value;
@@ -70,13 +70,13 @@ pub trait ToolAdapter: Send + Sync {
     fn default_extra_roots(&self) -> Vec<ExtraRootSpec> {
         Vec::new()
     }
-    fn resolve_root_path(&self, config: &AgentVaultConfig) -> PathBuf {
+    fn resolve_root_path(&self, config: &DiskWardenConfig) -> PathBuf {
         if let Some(p) = config.get_override(self.tool_id()) {
             return p.clone();
         }
         self.default_root_path()
     }
-    fn resolve_extra_roots(&self, config: &AgentVaultConfig) -> Vec<ExtraRootSpec> {
+    fn resolve_extra_roots(&self, config: &DiskWardenConfig) -> Vec<ExtraRootSpec> {
         if let Some(paths) = config.get_extra_overrides(self.tool_id()) {
             return paths
                 .iter()

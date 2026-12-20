@@ -6,7 +6,7 @@ pub mod retain_trimmer;
 pub mod same_vol_trash;
 pub mod vhdx_compact;
 
-use crate::config::AgentVaultConfig;
+use crate::config::DiskWardenConfig;
 use crate::foundation::audit_store::AuditStore;
 use crate::foundation::executor::dedup_hardlink::execute_hardlink_dedup;
 use crate::foundation::executor::fast_purge::{fast_purge_batch, fast_purge_path};
@@ -35,13 +35,13 @@ pub struct GovernanceExecRequest {
 
 /// 八策略统一空间治理执行器（接入路径级风控复核 + operations.db 审计落库）
 pub struct CleanupExecutor {
-    pub config: AgentVaultConfig,
+    pub config: DiskWardenConfig,
     pub audit: AuditStore,
     pub guardian_cfg: GuardianConfig,
 }
 
 impl CleanupExecutor {
-    pub fn new(config: AgentVaultConfig, guardian_cfg: GuardianConfig) -> Self {
+    pub fn new(config: DiskWardenConfig, guardian_cfg: GuardianConfig) -> Self {
         let audit = AuditStore::new(config.history_db_path());
         Self {
             config,
@@ -231,7 +231,7 @@ impl CleanupExecutor {
                     after_logical = 0;
                     after_disk = 0;
                     message = format!(
-                        "演练模式：将毫秒级移入同盘 .agentvault-trash（保留 {}h 后悔期）",
+                        "演练模式：将毫秒级移入同盘 .diskwarden-trash（保留 {}h 后悔期）",
                         self.guardian_cfg.trash_retention_hours
                     );
                 } else if !node.member_paths.is_empty() {
@@ -263,7 +263,7 @@ impl CleanupExecutor {
                         message = errs.into_iter().take(2).collect::<Vec<_>>().join("; ");
                     } else {
                         message = format!(
-                            "已同盘瞬移 {moved} 项至 .agentvault-trash（{}h 后自动销毁）",
+                            "已同盘瞬移 {moved} 项至 .diskwarden-trash（{}h 后自动销毁）",
                             self.guardian_cfg.trash_retention_hours
                         );
                     }

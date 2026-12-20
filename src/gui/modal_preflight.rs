@@ -2,7 +2,7 @@ use crate::foundation::guard::orphan_reaper::terminate_verified_orphan;
 use crate::foundation::platform_fs::format_bytes;
 use crate::foundation::types::{GovernanceAction, GovernanceNode, LockEvidence};
 use crate::gui::theme_icons::*;
-use crate::gui::AgentVaultApp;
+use crate::gui::DiskWardenApp;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke,
     Vec2,
@@ -28,7 +28,7 @@ pub struct PreflightModalItem {
     pub live_locks: Vec<LockEvidence>,
 }
 
-impl AgentVaultApp {
+impl DiskWardenApp {
     pub fn render_preflight_modal(&mut self, ctx: &egui::Context) {
         let Some(mut modal) = self.preflight_modal.clone() else {
             return;

@@ -1,4 +1,4 @@
-# AgentVault v3.0 内置工程工作区裁剪与构建产物规则库
+# DiskWarden v3.0 内置工程工作区裁剪与构建产物规则库
 
 [[retain_rules]]
 id = "workspace_flutter_build_hashes"

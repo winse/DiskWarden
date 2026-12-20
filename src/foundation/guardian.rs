@@ -1,4 +1,4 @@
-use crate::config::AgentVaultConfig;
+use crate::config::DiskWardenConfig;
 use crate::domains::RingRegistry;
 use crate::foundation::audit_store::{AuditStore, GuardianRunRecord};
 use crate::foundation::executor::same_vol_trash::purge_expired_trash;
@@ -25,21 +25,21 @@ pub struct GuardianTickEvent {
 
 /// 纯绿色应用内定时与磁盘低水位守护引擎：
 /// - 绝不写 Windows 注册表开机自启、绝不创建计划任务；
-/// - 仅在 AgentVault GUI 窗口运行/最小化期间，或显式运行 `agentvault guard` 期间存活；
+/// - 仅在 DiskWarden GUI 窗口运行/最小化期间，或显式运行 `diskwarden guard` 期间存活；
 /// - 严格执行恢复成本四级自治契约：
 ///   - L0（无锁过冷却）-> 允许自动 fast_purge / retain_latest_n；
-///   - L1（无锁过期沙盒）-> 仅自动移入同盘 .agentvault-trash（保留 48h 后悔期）；
+///   - L1（无锁过期沙盒）-> 仅自动移入同盘 .diskwarden-trash（保留 48h 后悔期）；
 ///   - L2 / L3 -> 绝不自动动刀，仅汇总 L2 可省告警；
 ///   - 绝不自动终止任何进程（僵尸孤儿进程仅限用户界面显式点击确认）。
 pub struct InAppGuardian {
-    pub config: AgentVaultConfig,
+    pub config: DiskWardenConfig,
     pub rules: RulesConfig,
     pub guardian_cfg: GuardianConfig,
 }
 
 impl InAppGuardian {
     pub fn new(
-        config: AgentVaultConfig,
+        config: DiskWardenConfig,
         rules: RulesConfig,
         guardian_cfg: GuardianConfig,
     ) -> Self {

@@ -1,8 +1,8 @@
 [package]
-name = "agentvault"
+name = "diskwarden"
 version = "3.0.0"
 edition = "2021"
-description = "AgentVault v3.0 — AI 时代的纯 Rust 原生磁盘守护工具（五环治理 · 恢复成本四级自治 · 路径级风控 · 应用内守护 · 内置 MCP/Skill）"
+description = "DiskWarden v3.0 — AI 时代的纯 Rust 原生磁盘守护工具（五环治理 · 恢复成本四级自治 · 路径级风控 · 应用内守护 · 内置 MCP/Skill）"
 license = "MIT"
 
 [dependencies]

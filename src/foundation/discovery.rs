@@ -1,5 +1,5 @@
 use crate::adapters::{appdata_local, appdata_roaming, home_dir};
-use crate::config::AgentVaultConfig;
+use crate::config::DiskWardenConfig;
 use crate::foundation::platform_fs::{
     normalize_path_key, query_wsl_registry_distros, WslRegistryDistro,
 };
@@ -44,7 +44,7 @@ pub struct ModelHubLocation {
 pub struct AutoDiscovery;
 
 impl AutoDiscovery {
-    pub fn discover(config: &AgentVaultConfig, rules: &RulesConfig) -> DiscoveredEnvironment {
+    pub fn discover(config: &DiskWardenConfig, rules: &RulesConfig) -> DiscoveredEnvironment {
         let temp_dir = env::temp_dir();
         let workspace_roots = Self::discover_workspace_roots(config, rules);
         let package_caches = Self::discover_package_caches();
@@ -305,7 +305,7 @@ impl AutoDiscovery {
     }
 
     /// 从配置、archive.db 历史会话 project_path 以及活跃进程 CWD 自动提取高频工程根
-    pub fn discover_workspace_roots(config: &AgentVaultConfig, rules: &RulesConfig) -> Vec<PathBuf> {
+    pub fn discover_workspace_roots(config: &DiskWardenConfig, rules: &RulesConfig) -> Vec<PathBuf> {
         let mut counts: HashMap<String, (PathBuf, usize)> = HashMap::new();
         let mut explicit: Vec<PathBuf> = Vec::new();
 

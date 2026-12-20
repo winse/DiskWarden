@@ -1,4 +1,4 @@
-name: Build & Release Windows Portable (Rust Native)
+name: Build & Release Windows Portable (DiskWarden Rust Native)
 
 on:
   push:
@@ -31,40 +31,41 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\release\agentvault.exe dist\AgentVault.exe
-          .\dist\AgentVault.exe --help | Out-Host
-          .\dist\AgentVault.exe drives --json | Out-Null
+          Copy-Item target\release\diskwarden.exe dist\DiskWarden.exe
+          .\dist\DiskWarden.exe --help | Out-Host
+          .\dist\DiskWarden.exe drives --json | Out-Null
+          .\dist\DiskWarden.exe rules list | Out-Host
 
       - name: Package Portable ZIP archive
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path release_pkg\AgentVault-Portable | Out-Null
-          Copy-Item dist\AgentVault.exe release_pkg\AgentVault-Portable\AgentVault.exe
-          Copy-Item README.md release_pkg\AgentVault-Portable\README.md
-          Compress-Archive -Path release_pkg\AgentVault-Portable\* -DestinationPath AgentVault-Windows-x64-Portable.zip -Force
+          New-Item -ItemType Directory -Force -Path release_pkg\DiskWarden-Portable | Out-Null
+          Copy-Item dist\DiskWarden.exe release_pkg\DiskWarden-Portable\DiskWarden.exe
+          Copy-Item README.md release_pkg\DiskWarden-Portable\README.md
+          Compress-Archive -Path release_pkg\DiskWarden-Portable\* -DestinationPath DiskWarden-Windows-x64-Portable.zip -Force
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AgentVault-Windows-x64-Portable
+          name: DiskWarden-Windows-x64-Portable
           path: |
-            dist/AgentVault.exe
-            AgentVault-Windows-x64-Portable.zip
+            dist/DiskWarden.exe
+            DiskWarden-Windows-x64-Portable.zip
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'portable-latest' }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && format('AgentVault {0} (Windows Native)', github.ref_name) || 'AgentVault Windows Native (Latest)' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && format('DiskWarden {0} (Windows Native)', github.ref_name) || 'DiskWarden Windows Native (Latest)' }}
           make_latest: true
           generate_release_notes: true
           body: |
-            ## AgentVault Windows Native（纯 Rust 单文件版）
+            ## DiskWarden（磁盘守望者）v3.0 Windows Native
 
-            - **单程序搞定**：原生 `egui` 深色桌面窗，无需浏览器、无本地 HTTP 端口、零外部依赖。
-            - **极速多线程盘点**：覆盖 Codex / Cursor / Antigravity / OpenCode / WorkBuddy / Claude Code 六大工具与 SQLite 热点剖析。
-            - **可逆优化与跨工具归档**：支持安全隔离清理、跨盘迁移 Junction、NTFS 压缩、SQLite VACUUM 以及 Zstd + FTS5 全文检索。
-            - **同 exe 内置 CLI**：双击打开桌面端，传参如 `AgentVault.exe scan` / `AgentVault.exe drives` 即运行命令行模式。
+            - **单文件纯绿色便携程序 (`DiskWarden.exe`)**：原生暗色 `egui` 工作台 + 结构化 CLI + 应用内水位守护 + 标准 `stdio` MCP Server + Skill 导出器，零外部运行时、零注册表自启污染。
+            - **全景五环磁盘治理**：覆盖 AI 客户端状态与记忆、Agent 沙盒/Worktree/Playwright、`%TEMP%` 与工程构建/包缓存、本地大模型权重（Ollama / HuggingFace / 硬链接去重）及 Docker / WSL2 `.vhdx` 虚拟磁盘紧缩。
+            - **恢复成本四级自治（L0 / L1 / L2 / L3）+ 五维路径风控**：精准识别进程路径锁、Win32 Restart Manager 句柄锁、僵尸孤儿进程、Docker Bind-Mount、Git 脏工作树与跨脚本引用。
+            - **AI-Native 双向协同**：内置 `diskwarden mcp` 工具与 `.diskwarden.toml` 沙盒租约协议，让 AI Agent 学会先查水位、申报 TTL 与安全回收。
           files: |
-            dist/AgentVault.exe
-            AgentVault-Windows-x64-Portable.zip
+            dist/DiskWarden.exe
+            DiskWarden-Windows-x64-Portable.zip

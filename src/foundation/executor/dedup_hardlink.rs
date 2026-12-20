@@ -94,7 +94,7 @@ pub fn execute_hardlink_dedup(
 
         // 原子备份替换，确保任何一步出错立即回滚
         let backup = dup.with_extension(format!(
-            "{}.av_dedup_bak",
+            "{}.dw_dedup_bak",
             dup.extension().and_then(|s| s.to_str()).unwrap_or("tmp")
         ));
         if let Err(e) = fs::rename(dup, &backup) {

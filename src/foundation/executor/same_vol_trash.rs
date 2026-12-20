@@ -7,9 +7,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-pub const SAME_VOL_TRASH_DIR: &str = ".agentvault-trash";
+pub const SAME_VOL_TRASH_DIR: &str = ".diskwarden-trash";
 
-/// 计算给定路径所在分区的同盘暂存根目录（如 `H:\.agentvault-trash`）
+/// 计算给定路径所在分区的同盘暂存根目录（如 `H:\.diskwarden-trash`）
 pub fn same_volume_trash_root(target: &Path) -> PathBuf {
     let vol = volume_root(target);
     #[cfg(windows)]
@@ -26,7 +26,7 @@ pub fn same_volume_trash_root(target: &Path) -> PathBuf {
     }
 }
 
-/// 毫秒级同盘瞬移至 `<盘符>:\.agentvault-trash\<op_id>\<idx>_<name>`，写入 `operations.db` 并支持 1 秒原路撤销
+/// 毫秒级同盘瞬移至 `<盘符>:\.diskwarden-trash\<op_id>\<idx>_<name>`，写入 `operations.db` 并支持 1 秒原路撤销
 pub fn move_to_same_volume_trash(
     target: &Path,
     op_id: &str,

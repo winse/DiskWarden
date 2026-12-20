@@ -1,5 +1,5 @@
 use crate::adapters::home_dir;
-use crate::config::AgentVaultConfig;
+use crate::config::DiskWardenConfig;
 use crate::domains::CleanupDomainProvider;
 use crate::foundation::discovery::DiscoveredEnvironment;
 use crate::foundation::guard::git_guard::{inspect_git_worktree_health, run_git_silent};
@@ -41,7 +41,7 @@ impl CleanupDomainProvider for AgentSprawlDomain {
 
     fn scan(
         &self,
-        _config: &AgentVaultConfig,
+        _config: &DiskWardenConfig,
         rules: &RulesConfig,
         env: &DiscoveredEnvironment,
         guard: &SafetyGuard,
