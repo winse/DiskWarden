@@ -1,0 +1,36 @@
+name: Bug Report / 问题反馈
+description: Report a bug or unexpected behavior / 报告错误或异常行为
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description / 问题描述
+      description: Briefly describe what happened and what you expected. / 请简要描述发生了什么以及预期行为。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce / 复现步骤
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment / 环境信息
+      description: OS, app/runtime version, browser or VS Code version (if applicable). / 操作系统、软件/运行时版本、浏览器或 VS Code 版本（如适用）。
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Screenshots / 日志或截图
+      description: Optional logs, error messages, or screenshots. / 可选的日志、错误信息或截图。
+    validations:
+      required: false
