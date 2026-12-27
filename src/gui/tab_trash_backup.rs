@@ -55,7 +55,7 @@ impl DiskWardenApp {
                     draw_pill(
                         ui,
                         &format!(
-                            "待决备份 {} 项 · {}",
+                            "待决备份 {} 项 · 登记量 {}",
                             self.staged_trash_count,
                             format_bytes(self.staged_trash_bytes)
                         ),
@@ -65,13 +65,16 @@ impl DiskWardenApp {
                     if expired_cnt > 0 {
                         draw_pill(
                             ui,
-                            &format!("已到期可回收 {expired_cnt} 项"),
+                            &format!("已到期待核验 {expired_cnt} 项"),
                             ACCENT_AMBER_BG,
                             ACCENT_AMBER_TEXT,
                         );
                     }
                     ui.label(
-                        RichText::new("默认保留 48h 后悔期，期间 1 秒无损原路还原；确认无碍后可随时永久销毁腾出空间，每次操作均会写入「操作审计日志」。")
+                        RichText::new(format!(
+                            "同盘暂存不立即释放空间。新暂存保留 {} 小时，已有记录沿用原期限。到期后按授权处理，还原冲突时暂停销毁。",
+                            self.guardian_cfg.trash_retention_hours
+                        ))
                             .color(TEXT_MUTED)
                             .size(11.2),
                     );
@@ -163,7 +166,7 @@ impl DiskWardenApp {
                                 },
                             )),
                             "切换暂存备份站显示范围",
-                            "在「仅显示当前待决（staged）暂存项」与「显示全部历史暂存项（含已还原/已销毁）」之间切换。",
+                            "在「仅显示待处理的暂存、冲突及待核对项」与「显示全部历史暂存项（含已还原/已销毁）」之间切换。",
                             "点击切换视图并刷新列表。",
                         )
                         .clicked()
@@ -253,6 +256,9 @@ impl DiskWardenApp {
                                 );
                                 if !is_staged {
                                     let (s_bg, s_fg, s_lbl) = match tr.status.as_str() {
+                                        "restore_conflict" => (ACCENT_AMBER_BG, ACCENT_AMBER_TEXT, "还原冲突，已暂停到期销毁"),
+                                        "legacy_review" => (ACCENT_AMBER_BG, ACCENT_AMBER_TEXT, "旧备份待核对"),
+                                        "needs_recovery" => (ACCENT_ROSE_BG, ACCENT_ROSE_TEXT, "操作中断，请核对路径"),
                                         "restored" => (ACCENT_BLUE_BG, ACCENT_BLUE_TEXT, "已还原"),
                                         "purged" => (BG_CONTROL, TEXT_MUTED, "已销毁"),
                                         _ => (BG_CONTROL, TEXT_SECONDARY, tr.status.as_str()),
@@ -276,7 +282,7 @@ impl DiskWardenApp {
                                 ui.label(
                                     RichText::new(format!(
                                         "到期: {}",
-                                        format_rfc3339_local(&tr.expires_at)
+                                        if tr.expires_at == "never" { "外部备份，长期保留".to_string() } else { format_rfc3339_local(&tr.expires_at) }
                                     ))
                                     .color(if expired {
                                         ACCENT_AMBER_TEXT
@@ -288,8 +294,8 @@ impl DiskWardenApp {
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    if is_staged {
-                                        if btn_tip_disabled(
+                                    if is_staged || matches!(tr.status.as_str(), "legacy_review" | "restore_conflict") {
+                                        if is_staged && tr.expires_at != "never" && btn_tip_disabled(
                                             ui.add_enabled(
                                                 self.busy_label.is_none(),
                                                 styled_btn(
@@ -301,11 +307,11 @@ impl DiskWardenApp {
                                             ),
                                             "永久销毁该暂存备份",
                                             format!(
-                                                "立即多线程彻底删除「{}」在暂存区的副本，真正释放 {} 磁盘空间（不可恢复，并写入操作审计日志）。",
+                                                "永久删除「{}」在暂存区的副本，备份大小 {}，实际释放取决于剩余引用（不可恢复，并写入操作审计日志）。",
                                                 tr.name,
                                                 format_bytes(tr.disk_bytes)
                                             ),
-                                            "确认原程序运行正常、不再需要后悔备份后点击，无需等待 48 小时到期即可立即腾出空间。",
+                                            "确认原程序运行正常、不再需要后悔备份后点击，无需等到保留期结束。",
                                             "当前有后台任务正在执行，请等待完成后再销毁。",
                                         )
                                         .clicked()
@@ -316,19 +322,19 @@ impl DiskWardenApp {
                                             ui.add_enabled(
                                                 self.busy_label.is_none(),
                                                 styled_btn(
-                                                    "1 秒撤销还原",
+                                                    "撤销还原",
                                                     ACCENT_BLUE_BG,
                                                     ACCENT_BLUE,
                                                     ACCENT_BLUE_TEXT,
                                                 ),
                                             ),
-                                            "1 秒无损原路撤销还原",
+                                            "核验后原路还原",
                                             format!(
-                                                "通过同盘原子重命名瞬间把「{}」（{}）无损移回原路径，零拷贝、不损文件，并写入操作审计日志。",
+                                                "核验「{}」（{}）及原路径。遇到冲突将保留两个版本。",
                                                 tr.name,
                                                 format_bytes(tr.disk_bytes)
                                             ),
-                                            "如果发现暂存清理影响了正常开发或程序运行，点击即可 1 秒恢复原状。",
+                                            "如果发现暂存清理影响了正常开发或程序运行，点击可尝试恢复。",
                                             "当前有后台任务正在执行，请等待完成后再还原。",
                                         )
                                         .clicked()
@@ -372,6 +378,15 @@ impl DiskWardenApp {
                                     open_explorer_path = Some(tr.trash_path.clone());
                                 }
                             });
+                            if let Some(paths) = self.trash_recovery_paths.get(&tr.id) {
+                                ui.label(RichText::new("中断操作的候选位置，请核对文件是否存在，勿覆盖现有库。")
+                                    .color(ACCENT_AMBER_TEXT).size(11.0));
+                                for path in paths {
+                                    if path_link_label(ui, path, 11.0, false, false) {
+                                        open_explorer_path = Some(path.clone());
+                                    }
+                                }
+                            }
                         });
                     ui.add_space(6.0);
                 }

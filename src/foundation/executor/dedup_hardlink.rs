@@ -1,7 +1,43 @@
 use crate::foundation::fingerprint::{are_already_hardlinked, compute_full_blake3};
-use crate::foundation::platform_fs::{is_reparse_point, same_volume};
+use crate::foundation::platform_fs::{
+    get_file_identity, get_file_size_info, is_reparse_point, same_volume, storage_path_key,
+    walk_tree_visit,
+};
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// 演练按本次选择的全部路径计算。只移除部分硬链接时仍有其他路径占用该文件。
+pub(super) fn predicted_release(roots: &[PathBuf]) -> u64 {
+    let mut total = 0u64;
+    let mut linked = HashMap::new();
+    let mut visit = |path: &Path, bytes: u64| {
+        let Some(id) = get_file_identity(path) else { return };
+        if id.num_links <= 1 {
+            total = total.saturating_add(bytes);
+        } else {
+            let names = linked.entry((id.volume_serial, id.file_index))
+                .or_insert_with(HashSet::new);
+            if names.insert(storage_path_key(path)) && names.len() == id.num_links as usize {
+                total = total.saturating_add(bytes);
+            }
+        }
+    };
+    let selected: HashMap<_, _> = roots.iter().map(|p| (storage_path_key(p), p)).collect();
+    for (key, path) in &selected {
+        if is_reparse_point(path) || Path::new(key).ancestors().skip(1)
+            .any(|p| p.to_str().is_some_and(|k| selected.contains_key(k)))
+        {
+            continue;
+        }
+        if path.is_dir() {
+            walk_tree_visit(path, |entry| visit(&entry.path, entry.disk_bytes));
+        } else if path.is_file() {
+            visit(path, get_file_size_info(path).disk_bytes);
+        }
+    }
+    total
+}
 
 #[derive(Debug, Clone)]
 pub struct HardlinkDedupResult {
@@ -14,7 +50,7 @@ pub struct HardlinkDedupResult {
 /// 同盘大权重硬链接去重：
 /// 1. 校验同分区、非 ReparsePoint、尚未硬链接、文件字节大小一致；
 /// 2. 对主文件与每个副本做全量 BLAKE3 字节级复核（杜绝采样哈希碰撞）；
-/// 3. 采用“先重命名临时备份 -> fs::hard_link -> 删除临时备份（失败立即自动回滚）”原子替换策略，确保 0 数据丢失！
+/// 3. 保留临时备份直至新链接可用，仅在旧文件的最后一个链接移除后计入释放量。
 pub fn execute_hardlink_dedup(
     primary: &Path,
     duplicates: &[&Path],
@@ -88,16 +124,11 @@ pub fn execute_hardlink_dedup(
 
         if dry_run {
             res.deduplicated_paths.push(dup.display().to_string());
-            res.saved_bytes += dup_len;
             continue;
         }
 
-        // 原子备份替换，确保任何一步出错立即回滚
-        let backup = dup.with_extension(format!(
-            "{}.dw_dedup_bak",
-            dup.extension().and_then(|s| s.to_str()).unwrap_or("tmp")
-        ));
-        if let Err(e) = fs::rename(dup, &backup) {
+        let backup = dup.with_file_name(format!(".dw_dedup_{}.bak", uuid::Uuid::new_v4()));
+        if let Err(e) = super::same_vol_trash::rename_new(dup, &backup) {
             res.skipped_paths.push((
                 dup.display().to_string(),
                 format!("重命名备份失败（可能被进程锁定）: {e}"),
@@ -106,20 +137,33 @@ pub fn execute_hardlink_dedup(
         }
         match fs::hard_link(primary, dup) {
             Ok(()) => {
-                let _ = fs::remove_file(&backup);
+                let released = if get_file_identity(&backup).is_some_and(|id| id.num_links == 1) {
+                    get_file_size_info(&backup).disk_bytes
+                } else {
+                    0
+                };
                 res.deduplicated_paths.push(dup.display().to_string());
-                res.saved_bytes += dup_len;
+                match fs::remove_file(&backup) {
+                    Ok(()) => res.saved_bytes = res.saved_bytes.saturating_add(released),
+                    Err(e) => res.skipped_paths.push((
+                        backup.display().to_string(),
+                        format!("链接已生效，未能移除旧副本，暂不计入释放量: {e}"),
+                    )),
+                }
             }
             Err(e) => {
-                // 失败立即无损回滚原文件
-                let _ = fs::rename(&backup, dup);
-                res.skipped_paths.push((
-                    dup.display().to_string(),
-                    format!("创建 NTFS 硬链接失败并已回滚: {e}"),
-                ));
+                let reason = match super::same_vol_trash::rename_new(&backup, dup) {
+                    Ok(()) => format!("创建 NTFS 硬链接失败并已回滚: {e}"),
+                    Err(err) => format!("链接失败 {e}，回滚失败 {err}，原件位于 {}", backup.display()),
+                };
+                res.skipped_paths.push((dup.display().to_string(), reason));
             }
         }
     }
 
+    if dry_run {
+        let selected: Vec<_> = res.deduplicated_paths.iter().map(PathBuf::from).collect();
+        res.saved_bytes = predicted_release(&selected);
+    }
     Ok(res)
 }

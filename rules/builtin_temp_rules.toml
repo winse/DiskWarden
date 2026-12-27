@@ -6,11 +6,12 @@ id = "temp_flutter_tools"
 name = "Flutter / Dart 孤儿编译临时目录"
 enabled = true
 globs = ["flutter_tools*", "flutter_test_compiler*"]
-min_age_hours = 2
+min_age_hours = 1
+keep_latest_n = 1
 restore_cost = "L0"
 action = "fast_purge"
 lock_hints = ["dart.exe", "dartaotruntime.exe", "flutter_tester.exe"]
-description = "Flutter CLI / 测试编译器遗留的临时目录，过冷却期且无句柄/路径锁时可零成本直清。"
+description = "Flutter CLI / 测试编译器遗留的临时目录，仅保留最新 1 项，过冷却期且无句柄/路径锁的旧条目可零成本直清。"
 
 [[temp_rules]]
 id = "temp_jvm_mockito_hsperf"
@@ -24,10 +25,10 @@ lock_hints = ["java.exe", "javaw.exe"]
 description = "Java/Gradle 测试与 JVM 性能计数器临时文件，退出后不会自动回收。"
 
 [[temp_rules]]
-id = "temp_foundry_codex_smoke"
-name = "Agent 冒烟与索引临时沙盒"
+id = "temp_agent_index"
+name = "Agent 索引临时目录"
 enabled = true
-globs = ["foundry-rm-smoke-*", "foundry-mcp-tools*", "codex-index-*", "diskwarden-tmp-*"]
+globs = ["codex-index-*", "diskwarden-tmp-*"]
 min_age_hours = 4
 restore_cost = "L0"
 action = "fast_purge"
@@ -66,5 +67,5 @@ globs = [
 min_age_hours = 12
 restore_cost = "L0"
 action = "fast_purge"
-lock_hints = ["msbuild.exe", "dotnet.exe", "cursor.exe"]
+lock_hints = ["msbuild.exe", "dotnet.exe", "cursor.exe", "code.exe", "firefox.exe"]
 description = "构建系统草稿区与客户端自动更新器下载遗留安装包。"

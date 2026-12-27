@@ -38,6 +38,16 @@ impl RingKind {
         }
     }
 
+    pub fn badge_code(&self) -> &'static str {
+        match self {
+            RingKind::AgentState => "C1",
+            RingKind::AgentSprawl => "C2",
+            RingKind::PatternAndCaches => "C3",
+            RingKind::ModelHub => "C4",
+            RingKind::ContainerVhdx => "C5",
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             RingKind::AgentState => "客户端状态",
@@ -50,23 +60,27 @@ impl RingKind {
 
     pub fn short_label(&self) -> &'static str {
         match self {
-            RingKind::AgentState => "第一环 · 客户端",
-            RingKind::AgentSprawl => "第二环 · 沙盒/WT",
-            RingKind::PatternAndCaches => "第三环 · 临时/构建",
-            RingKind::ModelHub => "第四环 · 大模型",
-            RingKind::ContainerVhdx => "第五环 · 容器/VHDX",
+            RingKind::AgentState => "C1 · 客户端",
+            RingKind::AgentSprawl => "C2 · 沙盒/WT",
+            RingKind::PatternAndCaches => "C3 · 临时/构建",
+            RingKind::ModelHub => "C4 · 大模型",
+            RingKind::ContainerVhdx => "C5 · 容器/VHDX",
         }
     }
 
     pub fn from_code(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "agent_state" | "r1" | "1" | "clients" => Some(RingKind::AgentState),
-            "agent_sprawl" | "r2" | "2" | "sprawl" | "sandboxes" => Some(RingKind::AgentSprawl),
-            "pattern_and_caches" | "r3" | "3" | "caches" | "temp" => {
+            "agent_state" | "c1" | "r1" | "1" | "clients" => Some(RingKind::AgentState),
+            "agent_sprawl" | "c2" | "r2" | "2" | "sprawl" | "sandboxes" => {
+                Some(RingKind::AgentSprawl)
+            }
+            "pattern_and_caches" | "c3" | "r3" | "3" | "caches" | "temp" => {
                 Some(RingKind::PatternAndCaches)
             }
-            "model_hub" | "r4" | "4" | "models" => Some(RingKind::ModelHub),
-            "container_vhdx" | "r5" | "5" | "vhdx" | "docker" => Some(RingKind::ContainerVhdx),
+            "model_hub" | "c4" | "r4" | "4" | "models" => Some(RingKind::ModelHub),
+            "container_vhdx" | "c5" | "r5" | "5" | "vhdx" | "docker" => {
+                Some(RingKind::ContainerVhdx)
+            }
             _ => None,
         }
     }
@@ -81,7 +95,7 @@ impl fmt::Display for RingKind {
 /// 恢复成本三级自治矩阵 (L0 自动直清 / L2 手动处理 / L3 核心保护)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum RestoreCostTier {
-    /// L0：零恢复成本（纯孤儿垃圾）—— 允许应用内自动守护 fast_purge / retain_latest_n 极速直清
+    /// L0：零恢复成本（已冷却且无任何运行中进程/句柄/宿主应用引用的纯孤儿垃圾与闲置缓存）—— 允许应用内自动守护 fast_purge / retain_latest_n 极速直清
     L0,
     /// L2（手动处理）：含原低成本暂存类与中/高重建成本项 —— 绝不自动动刀，由用户手动核对执行（低成本类建议先暂存作为备份）
     #[serde(alias = "L1")]
@@ -168,6 +182,10 @@ impl ThermalTier {
 pub enum LockKind {
     ProcessCmdline,
     RestartManagerHandle,
+    /// Windows 内核文件/目录共享模式探测命中的实时句柄占用（涵盖只读、内存映射、提权进程与目录 CWD 占用）
+    ActiveFileHandle,
+    /// 所属客户端主程序或关联运行进程正在活跃运行（禁止清理其正在引用的缓存）
+    OwningProcessRunning,
     OrphanProcess,
     DockerBindMount,
     GitDirtyWorktree,
@@ -216,7 +234,9 @@ pub enum GovernanceAction {
     RelocateJunction,
     HardlinkDedup,
     NtfsCompress,
+    NtfsLzxCompress,
     SqliteVacuum,
+    CursorKvPruneRebuild,
     VhdxCompactElevated,
     GitWorktreePrune,
     ManualOnly,
@@ -232,7 +252,9 @@ impl GovernanceAction {
             GovernanceAction::RelocateJunction => "relocate_junction",
             GovernanceAction::HardlinkDedup => "hardlink_dedup",
             GovernanceAction::NtfsCompress => "ntfs_compress",
+            GovernanceAction::NtfsLzxCompress => "ntfs_lzx_compress",
             GovernanceAction::SqliteVacuum => "sqlite_vacuum",
+            GovernanceAction::CursorKvPruneRebuild => "cursor_kv_prune_rebuild",
             GovernanceAction::VhdxCompactElevated => "vhdx_compact_elevated",
             GovernanceAction::GitWorktreePrune => "git_worktree_prune",
             GovernanceAction::ManualOnly => "manual_only",
@@ -242,13 +264,15 @@ impl GovernanceAction {
     pub fn label(&self) -> &'static str {
         match self {
             GovernanceAction::FastPurge => "极速直删 (fast_purge)",
-            GovernanceAction::SameVolumeTrash => "同盘暂存备份 (48h 可撤销)",
+            GovernanceAction::SameVolumeTrash => "同盘暂存备份",
             GovernanceAction::RetainLatestN => "保留最新 N 项裁剪",
             GovernanceAction::SafeQuarantine => "跨盘安全隔离 (可还原)",
             GovernanceAction::RelocateJunction => "跨盘迁移 + Junction",
             GovernanceAction::HardlinkDedup => "同盘硬链接去重",
             GovernanceAction::NtfsCompress => "NTFS 透明压缩 (可逆)",
+            GovernanceAction::NtfsLzxCompress => "NTFS LZX 高压冷压缩 (可逆)",
             GovernanceAction::SqliteVacuum => "SQLite 原地 VACUUM",
+            GovernanceAction::CursorKvPruneRebuild => "Cursor 库瘦身重建 (保留设置)",
             GovernanceAction::VhdxCompactElevated => "VHDX 按需 UAC 紧缩",
             GovernanceAction::GitWorktreePrune => "清理损坏 Worktree 元数据",
             GovernanceAction::ManualOnly => "仅诊断 / 保护",
@@ -264,7 +288,9 @@ impl GovernanceAction {
             "relocate_junction" | "junction" => GovernanceAction::RelocateJunction,
             "hardlink_dedup" | "dedup" => GovernanceAction::HardlinkDedup,
             "ntfs_compress" | "compress" => GovernanceAction::NtfsCompress,
+            "ntfs_lzx_compress" | "lzx_compress" | "lzx" => GovernanceAction::NtfsLzxCompress,
             "sqlite_vacuum" | "vacuum" => GovernanceAction::SqliteVacuum,
+            "cursor_kv_prune_rebuild" | "cursor_prune_db" => GovernanceAction::CursorKvPruneRebuild,
             "vhdx_compact_elevated" | "vhdx_compact" => GovernanceAction::VhdxCompactElevated,
             "git_worktree_prune" => GovernanceAction::GitWorktreePrune,
             _ => GovernanceAction::ManualOnly,
@@ -278,6 +304,8 @@ impl GovernanceAction {
                 | GovernanceAction::SafeQuarantine
                 | GovernanceAction::RelocateJunction
                 | GovernanceAction::NtfsCompress
+                | GovernanceAction::NtfsLzxCompress
+                | GovernanceAction::CursorKvPruneRebuild
         )
     }
 }
@@ -436,6 +464,15 @@ pub struct FullGovernanceReport {
     pub total_l3_protected_bytes: u64,
     pub discovered_workspace_roots: Vec<String>,
     pub nodes: Vec<GovernanceNode>,
+    /// 扫描模式标识："full_scan" | "history_only" | "history_first" | "history_patched"
+    #[serde(default)]
+    pub scan_mode: String,
+    /// 本次历史快扫/合并探测的已知清理热点目录数
+    #[serde(default)]
+    pub history_targets_probed: usize,
+    /// 本次是否跳过了全盘五环扫描
+    #[serde(default)]
+    pub full_scan_skipped: bool,
 }
 
 // ============================================================================
@@ -451,6 +488,9 @@ pub struct TempRuleSpec {
     pub globs: Vec<String>,
     #[serde(default = "default_4")]
     pub min_age_hours: u64,
+    /// 可选：按深层 mtime 保留最新 N 项匹配条目，仅对其余更旧条目执行清理
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_latest_n: Option<usize>,
     #[serde(default = "default_l0")]
     pub restore_cost: String,
     #[serde(default = "default_fast_purge")]
@@ -459,6 +499,10 @@ pub struct TempRuleSpec {
     pub lock_hints: Vec<String>,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -480,6 +524,10 @@ pub struct RetainRuleSpec {
     pub restore_cost: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -506,6 +554,10 @@ pub struct WorkspaceArtifactRuleSpec {
     pub action: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -521,6 +573,10 @@ pub struct SandboxRootSpec {
     pub enabled: bool,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 /// 用户自定义的通用目录/Glob 规则
@@ -536,12 +592,22 @@ pub struct CustomRuleSpec {
     pub min_age_hours: u64,
     #[serde(default)]
     pub keep_latest_n: Option<usize>,
+    #[serde(default)]
+    pub hash_dirs_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep_file_globs: Vec<String>,
     #[serde(default = "default_l2")]
     pub restore_cost: String,
     #[serde(default = "default_same_vol_trash")]
     pub action: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lock_hints: Vec<String>,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -620,10 +686,31 @@ impl RulesConfig {
             stale_days: sb.stale_days,
         }
     }
+
+    pub fn builtin_rule_ids() -> std::collections::HashSet<String> {
+        let b = Self::builtin();
+        let mut ids = std::collections::HashSet::new();
+        for r in b.temp_rules {
+            ids.insert(r.id);
+        }
+        for r in b.retain_rules {
+            ids.insert(r.id);
+        }
+        for r in b.workspace_artifact_rules {
+            ids.insert(r.id);
+        }
+        for r in b.sandbox_roots {
+            ids.insert(r.id);
+        }
+        for r in b.custom_rules {
+            ids.insert(r.id);
+        }
+        ids
+    }
 }
 
 /// 应用内守护策略配置 (guardian.toml) — 纯绿色，不写注册表/计划任务
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardianConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -639,8 +726,8 @@ pub struct GuardianConfig {
     /// 低水位自动触发阈值 (GB)
     #[serde(default = "default_10")]
     pub critical_free_gb: u64,
-    /// 允许自动清理 L0（零恢复成本孤儿垃圾）；手动项与保护项绝不自动动刀
-    #[serde(default = "default_true")]
+    /// 明确授权守护清理 L0 和到期暂存。没有配置或字段时仅监测水位。
+    #[serde(default)]
     pub auto_purge_l0: bool,
     /// 手动同盘暂存备份（.diskwarden-trash）后悔期保留小时数（默认 48h）
     #[serde(default = "default_48")]
@@ -651,6 +738,15 @@ pub struct GuardianConfig {
     /// 单次自动守护最大处理条目数熔断上限
     #[serde(default = "default_120")]
     pub max_auto_items_per_run: usize,
+    /// 优先按历史清理目录极速腾空间，避免每次巡检一上来就全盘扫描（默认 true）
+    #[serde(default = "default_true")]
+    pub history_first: bool,
+    /// 低水位告警下，若历史清理目录回收后分区仍处于 Critical，是否允许回退执行轻量探索扫描（默认 true）
+    #[serde(default = "default_true")]
+    pub fallback_full_scan_on_critical: bool,
+    /// 回退探索扫描的最小冷却间隔（小时，默认 24h），防止持续低水位时反复全盘扫消耗磁盘 I/O
+    #[serde(default = "default_24")]
+    pub full_scan_cooldown_hours: u64,
 }
 
 impl Default for GuardianConfig {
@@ -661,10 +757,13 @@ impl Default for GuardianConfig {
             sweep_interval_minutes: 360,
             warning_free_gb: 20,
             critical_free_gb: 10,
-            auto_purge_l0: true,
+            auto_purge_l0: false,
             trash_retention_hours: 48,
             max_auto_reclaim_bytes_per_run: default_max_auto_bytes(),
             max_auto_items_per_run: 120,
+            history_first: true,
+            fallback_full_scan_on_critical: true,
+            full_scan_cooldown_hours: 24,
         }
     }
 }

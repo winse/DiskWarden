@@ -115,6 +115,20 @@ fn detect_duplicate_extensions(ext_dir: &Path) -> Vec<String> {
     dups
 }
 
+fn detect_hidden_temp_extension_dirs(ext_dir: &Path) -> usize {
+    let Ok(rd) = fs::read_dir(ext_dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|e| {
+            let p = e.path();
+            p.is_dir()
+                && !is_reparse_point(&p)
+                && e.file_name().to_string_lossy().starts_with('.')
+        })
+        .count()
+}
+
 fn evaluate_bloat_warnings(
     tool_id: &str,
     name: &str,
@@ -186,6 +200,10 @@ fn evaluate_bloat_warnings(
         if !dups.is_empty() {
             let preview = dups.into_iter().take(3).collect::<Vec<_>>().join(", ");
             warnings.push(format!("同扩展多版本共存: {preview}"));
+        }
+        let hidden_cnt = detect_hidden_temp_extension_dirs(sub_path);
+        if hidden_cnt > 0 {
+            warnings.push(format!("含 {hidden_cnt} 个安装/卸载遗留隐藏临时目录"));
         }
     }
 
@@ -396,6 +414,12 @@ impl AssetScanner {
                 disk_bytes: info.disk_bytes,
                 file_count: 1,
                 compressed: info.ntfs_compressed,
+                latest_mtime: fs::metadata(root)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0),
                 ..Default::default()
             };
             if include_candidates
@@ -605,6 +629,7 @@ impl AssetScanner {
                 cleanup_tier: eff_tier,
                 clear_children_only: spec.clear_children_only,
                 bloat_warnings: warnings,
+                latest_mtime: agg.latest_mtime,
                 ..Default::default()
             });
         }
@@ -715,6 +740,7 @@ impl AssetScanner {
         let mut total_disk = 0u64;
         let mut total_files = 0u64;
         let mut any_compressed = root_exists && is_ntfs_compressed(&root);
+        let mut max_latest_mtime = 0.0f64;
         let mut reclaimable_sum = 0u64;
         let mut children = Vec::new();
 
@@ -726,6 +752,9 @@ impl AssetScanner {
             total_disk += totals.disk_bytes;
             total_files += totals.file_count;
             any_compressed |= totals.compressed;
+            if totals.latest_mtime > max_latest_mtime {
+                max_latest_mtime = totals.latest_mtime;
+            }
             reclaimable_sum += main_reclaim;
             children.extend(main_children);
         }
@@ -738,6 +767,9 @@ impl AssetScanner {
             total_disk += es_totals.disk_bytes;
             total_files += es_totals.file_count;
             any_compressed |= es_totals.compressed;
+            if es_totals.latest_mtime > max_latest_mtime {
+                max_latest_mtime = es_totals.latest_mtime;
+            }
             reclaimable_sum += es_reclaim;
 
             let (es_warnings, es_tier) = evaluate_bloat_warnings(
@@ -766,6 +798,7 @@ impl AssetScanner {
                 cleanup_tier: es_tier,
                 clear_children_only: es.clear_children_only,
                 bloat_warnings: es_warnings,
+                latest_mtime: es_totals.latest_mtime,
                 ..Default::default()
             });
         }
@@ -784,6 +817,7 @@ impl AssetScanner {
             file_count: total_files,
             recommended_strategies: vec!["ntfs_compress".into(), "relocate_junction".into()],
             children,
+            latest_mtime: max_latest_mtime,
             ..Default::default()
         };
         (tool_node, reclaimable_sum)
@@ -840,6 +874,13 @@ impl AssetScanner {
             .bytes()
             .fold(1469598103934665603u64, |acc, b| acc.wrapping_mul(1099511628211) ^ b as u64);
 
+        let file_mtime = fs::metadata(fpath)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+
         let node = AssetNode {
             id: format!("file:{tool_id}:{fname}:{}", hash_val % 1_000_000),
             tool_id: tool_id.into(),
@@ -855,6 +896,7 @@ impl AssetScanner {
             sqlite_health: health,
             recommended_strategies: strategies,
             bloat_warnings: warnings,
+            latest_mtime: file_mtime,
             ..Default::default()
         };
         (node, reclaim)

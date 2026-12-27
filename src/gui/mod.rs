@@ -20,10 +20,15 @@ use crate::foundation::executor::same_vol_trash::{
 };
 use crate::foundation::executor::{CleanupExecutor, ExecAuditContext, GovernanceExecRequest};
 use crate::foundation::guard::SafetyGuard;
-use crate::foundation::guardian::{GuardianTickEvent, InAppGuardian};
+use crate::foundation::guardian::{GuardianScanMode, GuardianTickEvent, InAppGuardian};
+use crate::foundation::history_index::{
+    annotate_report_with_history, apply_diff_report_to_cached_report,
+    build_report_from_history_probe, merge_history_probe_into_report, probe_history_targets,
+    CleanupHistorySummary,
+};
 use crate::foundation::platform_fs::{
-    format_bytes, invalidate_path_exists_cache, invalidate_path_exists_entry, list_disk_drives,
-    reveal_in_explorer,
+    extract_drive_key, format_bytes, invalidate_path_exists_cache, invalidate_path_exists_entry,
+    list_disk_drives, reveal_in_explorer,
 };
 use crate::foundation::types::{
     DriveWatermarkStatus, FullGovernanceReport, GovernanceAction, GovernanceNode, GuardianConfig,
@@ -32,6 +37,7 @@ use crate::foundation::types::{
 use crate::gui::modal_action_guide::ActionGuideModalState;
 use crate::gui::modal_operation_detail::OperationDetailModalState;
 use crate::gui::modal_preflight::{PreflightModalItem, PreflightModalState};
+use crate::gui::tab_rings::deduplicate_conflicting_exec_entries;
 use crate::gui::theme_icons::*;
 use crate::gui::tooltips::*;
 use crate::models::{
@@ -51,6 +57,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TierFilter {
@@ -122,6 +129,11 @@ pub enum BgEvent {
         nodes: Vec<GovernanceNode>,
     },
     FullScanDone(FullGovernanceReport),
+    HistoryScanDone {
+        report: FullGovernanceReport,
+        probed_count: usize,
+        hit_count: usize,
+    },
     PreflightDone(PreflightModalState),
     ExecDone(DiffReport),
     GuardianTick(GuardianTickEvent),
@@ -149,6 +161,7 @@ pub struct DiskWardenApp {
     pub config: DiskWardenConfig,
     pub rules_cfg: RulesConfig,
     pub guardian_cfg: GuardianConfig,
+    pub guardian_draft: GuardianConfig,
     pub tx: Sender<BgEvent>,
     pub rx: Receiver<BgEvent>,
     pub guardian_stop: Arc<AtomicBool>,
@@ -158,12 +171,14 @@ pub struct DiskWardenApp {
     pub active_tab: ActiveTab,
     pub sidebar_collapsed: bool,
     pub scanning: bool,
+    pub scanning_history: bool,
     pub busy_label: Option<String>,
     pub status_toast: Option<StatusToast>,
 
     // Top dashboard & Five-Ring state
     pub drives: Vec<DriveWatermarkStatus>,
     pub gov_report: Option<FullGovernanceReport>,
+    pub history_summary: CleanupHistorySummary,
     pub drive_filter: Option<String>,
     pub ring_filter: Option<RingKind>,
     pub tier_filter: TierFilter,
@@ -184,6 +199,10 @@ pub struct DiskWardenApp {
     pub guardian_runs: Vec<GuardianRunRecord>,
     pub guardian_total_freed: u64,
     pub skill_targets: Vec<AgentSkillTarget>,
+    pub rules_file_mtime: Option<SystemTime>,
+    pub rules_dirty: bool,
+    pub rules_external_change_pending: bool,
+    pub last_rules_sync_check: Instant,
     pub new_rule_name: String,
     pub new_rule_dir: String,
     pub new_rule_glob: String,
@@ -199,6 +218,8 @@ pub struct DiskWardenApp {
 
     // Staging Trash Backup tab
     pub trash_entries: Vec<TrashEntryRecord>,
+    pub trash_recovery_paths: HashMap<String, Vec<String>>,
+    // 沿用旧字段名，界面汇总所有待决记录，包括还原冲突和待核对项。
     pub staged_trash_count: usize,
     pub staged_trash_bytes: u64,
     pub show_all_trash_entries: bool,
@@ -242,14 +263,25 @@ impl DiskWardenApp {
             .egui_ctx
             .load_texture("dw_logo_v3", img, egui::TextureOptions::LINEAR);
 
-        let rules_cfg = config.load_rules();
+        let (rules_cfg, startup_rule_error) = match config.load_rules_strict() {
+            Ok(rules) => (rules, None),
+            Err(e) => (RulesConfig::builtin(), Some(e)),
+        };
+        let rules_file_mtime = config.rules_mtime();
         let guardian_cfg = config.load_guardian_config();
         let history_limit = 200usize;
         let audit = AuditStore::new(config.history_db_path());
+        let recovery = crate::foundation::executor::same_vol_trash::reconcile_trash(&audit);
+        // 首次升级自动从存量 operations 表回填历史清理目录热点（纯 SQLite 操作，零磁盘扫描）
+        if startup_rule_error.is_none() {
+            audit.ensure_history_backfilled(&rules_cfg);
+        }
         let history_items = audit.list_diff_reports(history_limit);
         let history_total_count = audit.count_diff_reports();
-        let trash_entries = audit.list_trash_entries(true, 300);
-        let (staged_trash_count, staged_trash_bytes) = audit.count_staged_trash();
+        let history_summary = audit.history_target_summary(10);
+        let all_history_targets = audit.list_all_history_targets(500);
+        let trash_entries = audit.list_trash_entries(true, i32::MAX as usize);
+        let (staged_trash_count, staged_trash_bytes) = audit.count_pending_trash();
         let guardian_runs = audit.list_guardian_runs(50);
         let guardian_total_freed = audit.total_guardian_freed_bytes();
         let archive_stats = ArchiveStore::new(config.archive_db_path()).get_stats();
@@ -268,7 +300,7 @@ impl DiskWardenApp {
         let (tx, rx) = mpsc::channel();
         let guardian_stop = Arc::new(AtomicBool::new(false));
 
-        // 启动纯绿色应用内水位哨兵（窗口存活期间 60s 零开销轮询水位，关闭即停）
+        // 启动纯绿色应用内水位哨兵（窗口存活期间 定期轮询水位，默认历史优先免全盘扫，关窗即停）
         let g_runner = InAppGuardian::new(config.clone(), rules_cfg.clone(), guardian_cfg.clone());
         let tx_g = tx.clone();
         let ctx_g = cc.egui_ctx.clone();
@@ -277,13 +309,21 @@ impl DiskWardenApp {
             ctx_g.request_repaint();
         });
 
-        let cached_report = std::fs::read_to_string(config.data_dir.join("v3_scan_snapshot.json"))
+        let mut cached_report = std::fs::read_to_string(config.data_dir.join("v3_2_scan_snapshot.json"))
             .ok()
             .and_then(|raw| serde_json::from_str::<FullGovernanceReport>(&raw).ok());
+        if let Some(rep) = cached_report.as_mut() {
+            rep.drives = drives.clone();
+            annotate_report_with_history(rep, &all_history_targets);
+        }
+
+        let has_cached_snapshot = cached_report.is_some();
+        let has_history_targets = history_summary.total_targets > 0;
 
         let mut app = Self {
             config,
             rules_cfg,
+            guardian_draft: guardian_cfg.clone(),
             guardian_cfg,
             tx,
             rx,
@@ -293,10 +333,12 @@ impl DiskWardenApp {
             active_tab: ActiveTab::Rings,
             sidebar_collapsed: false,
             scanning: false,
+            scanning_history: false,
             busy_label: None,
             status_toast: None,
             drives,
             gov_report: cached_report,
+            history_summary,
             drive_filter: None,
             ring_filter: None,
             tier_filter: TierFilter::All,
@@ -313,6 +355,10 @@ impl DiskWardenApp {
             guardian_runs,
             guardian_total_freed,
             skill_targets,
+            rules_file_mtime,
+            rules_dirty: false,
+            rules_external_change_pending: false,
+            last_rules_sync_check: Instant::now(),
             new_rule_name: String::new(),
             new_rule_dir: String::new(),
             new_rule_glob: String::new(),
@@ -323,6 +369,7 @@ impl DiskWardenApp {
             history_limit,
             history_category: HistoryCategoryFilter::All,
             history_search: String::new(),
+            trash_recovery_paths: Self::recovery_paths(&audit, &trash_entries),
             trash_entries,
             staged_trash_count,
             staged_trash_bytes,
@@ -344,8 +391,26 @@ impl DiskWardenApp {
             sync_status_text: String::new(),
         };
 
-        // 首屏自动并发执行五环全景扫描
-        app.start_full_scan(&cc.egui_ctx);
+        // 启动策略：
+        // - 已有上次快照：直接零盘扫描秒开（仅实时刷新分区水位），避免每次启动就全盘读目录；
+        // - 无快照但已有历史清理目录：仅执行极速「历史目录快扫」；
+        // - 全新冷启动（既无快照也无历史）：才执行一次全景五环扫描建立基线。
+        if !has_cached_snapshot && startup_rule_error.is_none() {
+            if has_history_targets {
+                app.start_history_scan(&cc.egui_ctx);
+            } else {
+                app.start_full_scan(&cc.egui_ctx);
+            }
+        }
+        match recovery {
+            Ok(0) => {}
+            Ok(n) => app.set_simple_toast(format!("{n} 项暂存需要核对，请查看暂存历史"), ACCENT_AMBER),
+            Err(e) => app.set_simple_toast(format!("暂存核对失败，未执行销毁：{e}"), ACCENT_ROSE),
+        }
+        if let Some(e) = startup_rule_error {
+            app.rules_external_change_pending = true;
+            app.set_simple_toast(format!("规则未加载，请修复原文件后重新加载。{e}"), ACCENT_ROSE);
+        }
         app
     }
 
@@ -402,25 +467,182 @@ impl DiskWardenApp {
         }
     }
 
+    fn recovery_paths(audit: &AuditStore, entries: &[TrashEntryRecord]) -> HashMap<String, Vec<String>> {
+        use crate::foundation::executor::cursor_db_prune::recovery_paths;
+        entries.iter().filter_map(|entry| {
+            let paths = recovery_paths(audit, entry);
+            if paths.is_empty() { return None; }
+            Some((entry.id.clone(), paths.into_iter().map(|p| p.display().to_string()).collect()))
+        }).collect()
+    }
+
     pub fn refresh_history_and_trash(&mut self) {
         invalidate_path_exists_cache();
         let audit = AuditStore::new(self.config.history_db_path());
+        if let Err(e) = crate::foundation::executor::same_vol_trash::reconcile_interrupted_trash(&audit) {
+            self.set_simple_toast(format!("暂存核对失败，待决列表可能不完整：{e}"), ACCENT_ROSE);
+        }
         let lim = self.history_limit.max(50);
         self.history_items = audit.list_diff_reports(lim);
         self.history_total_count = audit.count_diff_reports();
-        self.trash_entries = audit.list_trash_entries(!self.show_all_trash_entries, 300);
-        let (staged_cnt, staged_bytes) = audit.count_staged_trash();
+        self.trash_entries = audit.list_trash_entries(!self.show_all_trash_entries, i32::MAX as usize);
+        self.trash_recovery_paths = Self::recovery_paths(&audit, &self.trash_entries);
+        let (staged_cnt, staged_bytes) = audit.count_pending_trash();
         self.staged_trash_count = staged_cnt;
         self.staged_trash_bytes = staged_bytes;
         self.guardian_runs = audit.list_guardian_runs(50);
         self.guardian_total_freed = audit.total_guardian_freed_bytes();
+        self.history_summary = audit.history_target_summary(10);
+    }
+
+    /// 零目录遍历刷新各盘当前可用空间与水位（仅调用 Win32 GetDiskFreeSpaceExW）
+    pub fn refresh_drives_zero_scan(&mut self) {
+        let fresh: Vec<DriveWatermarkStatus> = list_disk_drives()
+            .iter()
+            .map(|d| {
+                DriveWatermarkStatus::from_drive(
+                    d,
+                    self.guardian_cfg.warning_free_gb,
+                    self.guardian_cfg.critical_free_gb,
+                )
+            })
+            .collect();
+        self.drives = fresh.clone();
+        self.prune_stale_drive_filter();
+        if let Some(rep) = self.gov_report.as_mut() {
+            rep.drives = fresh;
+        }
+    }
+
+    fn persist_gov_snapshot(&self) {
+        if let Some(rep) = &self.gov_report {
+            if let Ok(json) = serde_json::to_string(rep) {
+                let _ = std::fs::write(self.config.data_dir.join("v3_2_scan_snapshot.json"), json);
+            }
+        }
+    }
+
+    pub fn reload_rules_from_disk(&mut self, notify: bool, custom_msg: Option<String>) {
+        let mtime = self.config.rules_mtime();
+        let rules = match self.config.load_rules_strict() {
+            Ok(rules) => rules,
+            Err(e) => {
+                self.rules_file_mtime = mtime;
+                self.rules_external_change_pending = true;
+                self.set_simple_toast(format!("规则未更新，已保留当前设置。请修复原文件后重试。{e}"), ACCENT_ROSE);
+                return;
+            }
+        };
+        self.rules_cfg = rules;
+        self.rules_file_mtime = mtime;
+        self.rules_dirty = false;
+        self.rules_external_change_pending = false;
+        if notify {
+            self.refresh_history_and_trash();
+            let msg = custom_msg.unwrap_or_else(|| {
+                format!(
+                    "已从 {} 重新加载规则库",
+                    self.config.rules_path().display()
+                )
+            });
+            self.set_simple_toast(msg, ACCENT_EMERALD_TEXT);
+        }
+    }
+
+    /// 检测 rules.toml 是否被外部（如 Codex / Antigravity / OpenCode 等 AI Agent 或 CLI）修改并热同步
+    pub fn check_external_rules_sync(&mut self, force: bool) {
+        if !force && self.last_rules_sync_check.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_rules_sync_check = Instant::now();
+        let disk_mtime = self.config.rules_mtime();
+        if disk_mtime.is_some() && disk_mtime != self.rules_file_mtime {
+            if self.rules_dirty {
+                self.rules_external_change_pending = true;
+            } else {
+                self.reload_rules_from_disk(
+                    true,
+                    Some("检测到外部（AI Agent / CLI）更新了 rules.toml，已自动同步最新规则".into()),
+                );
+            }
+        }
+    }
+
+    /// 优先按历史清理目录与已知热点极速快扫（零全盘遍历；若尚无任何历史记录则自动退回一次全景扫描建库）
+    pub fn start_history_scan(&mut self, ctx: &egui::Context) {
+        if self.scanning {
+            return;
+        }
+        self.check_external_rules_sync(true);
+        let audit_check = AuditStore::new(self.config.history_db_path());
+        audit_check.ensure_history_backfilled(&self.rules_cfg);
+        let summary_check = audit_check.history_target_summary(10);
+        self.history_summary = summary_check;
+        if self.history_summary.total_targets == 0 {
+            self.set_simple_toast(
+                "暂无历史清理目录记录，自动执行一次全景五环扫描以建立历史热点索引...",
+                ACCENT_BLUE_TEXT,
+            );
+            self.start_full_scan(ctx);
+            return;
+        }
+
+        self.scanning = true;
+        self.scanning_history = true;
+        let cfg = self.config.clone();
+        let rules = self.rules_cfg.clone();
+        let gcfg = self.guardian_cfg.clone();
+        let existing_report = self.gov_report.clone();
+        let mut preferred_drives: Vec<String> = Vec::new();
+        if let Some(df) = &self.drive_filter {
+            preferred_drives.push(df.clone());
+        }
+        for d in &self.drives {
+            if d.level == WatermarkLevel::Critical {
+                if let Some(dk) = extract_drive_key(&d.drive) {
+                    if !preferred_drives.contains(&dk) {
+                        preferred_drives.push(dk);
+                    }
+                }
+            }
+        }
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+
+        thread::spawn(move || {
+            let audit = AuditStore::new(cfg.history_db_path());
+            let targets = audit.list_history_targets_prioritized(&preferred_drives, None, false, 200);
+            let guard = SafetyGuard::capture(&rules, false);
+            let probe = probe_history_targets(&targets, &rules, &guard, Some(&audit));
+            let fresh_drives: Vec<DriveWatermarkStatus> = list_disk_drives()
+                .iter()
+                .map(|d| {
+                    DriveWatermarkStatus::from_drive(d, gcfg.warning_free_gb, gcfg.critical_free_gb)
+                })
+                .collect();
+            let mut report = if let Some(prev) = existing_report.as_ref() {
+                merge_history_probe_into_report(prev, &probe, &targets, fresh_drives)
+            } else {
+                build_report_from_history_probe(&probe, &gcfg, "history_only")
+            };
+            let all_hist = audit.list_all_history_targets(500);
+            annotate_report_with_history(&mut report, &all_hist);
+            let _ = tx.send(BgEvent::HistoryScanDone {
+                report,
+                probed_count: probe.probed_count,
+                hit_count: probe.hit_count,
+            });
+            ctx_c.request_repaint();
+        });
     }
 
     pub fn start_full_scan(&mut self, ctx: &egui::Context) {
         if self.scanning {
             return;
         }
+        self.check_external_rules_sync(true);
         self.scanning = true;
+        self.scanning_history = false;
         if self.gov_report.is_none() {
             self.gov_report = Some(FullGovernanceReport {
                 drives: self.drives.clone(),
@@ -457,19 +679,31 @@ impl DiskWardenApp {
     }
 
     pub fn start_preflight_selected(&mut self, ctx: &egui::Context) {
-        let entries: Vec<(GovernanceNode, GovernanceAction)> =
+        let raw_entries: Vec<(GovernanceNode, GovernanceAction)> =
             self.selected_nodes.values().cloned().collect();
-        if entries.is_empty() {
+        if raw_entries.is_empty() {
             return;
+        }
+        let (entries, dropped_redundant) = deduplicate_conflicting_exec_entries(raw_entries);
+        if dropped_redundant > 0 {
+            self.set_simple_toast(
+                format!(
+                    "已自动合并去重 {dropped_redundant} 项被父沙盒整目录操作涵盖的内部构建缓存，避免重复处理"
+                ),
+                ACCENT_CYAN_TEXT,
+            );
         }
         self.busy_label = Some("正在执行五维路径锁与 RestartManager 句柄预检...".into());
         let rules = self.rules_cfg.clone();
         let dest = self.custom_destination.trim().to_string();
+        let cfg = self.config.clone();
+        let policy = self.guardian_cfg.clone();
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
 
         thread::spawn(move || {
             let guard = SafetyGuard::capture(&rules, true);
+            let executor = CleanupExecutor::new(cfg, policy);
             let mut items = Vec::with_capacity(entries.len());
             let mut has_hard_blocker = false;
             let mut total_reclaim_est = 0u64;
@@ -478,17 +712,13 @@ impl DiskWardenApp {
 
             for (node, action) in entries {
                 let mut live_locks = node.lock_evidence.clone();
-                if node.member_paths.is_empty() && Path::new(&node.path).exists() {
-                    let (ev, _, _) = guard.inspect_path(
-                        Path::new(&node.path),
-                        node.provider_id == "git_worktree",
-                        true,
-                    );
-                    // 合并最新句柄/进程锁
-                    for e in ev {
-                        if !live_locks.iter().any(|x| x.summary == e.summary) {
-                            live_locks.push(e);
-                        }
+                // 统一执行全维度实时复检（覆盖单路径、member_paths 批次、宿主客户端进程、所属工程活跃进程与内核共享锁）
+                for e in guard.inspect_node_live(&node) {
+                    if !live_locks
+                        .iter()
+                        .any(|x| x.summary == e.summary && x.ref_file == e.ref_file)
+                    {
+                        live_locks.push(e);
                     }
                 }
                 if live_locks.iter().any(|l| l.is_hard_blocker)
@@ -497,6 +727,10 @@ impl DiskWardenApp {
                         GovernanceAction::FastPurge
                             | GovernanceAction::SameVolumeTrash
                             | GovernanceAction::SafeQuarantine
+                            | GovernanceAction::RetainLatestN
+                            | GovernanceAction::GitWorktreePrune
+                            | GovernanceAction::CursorKvPruneRebuild
+                            | GovernanceAction::NtfsLzxCompress
                     )
                 {
                     has_hard_blocker = true;
@@ -512,19 +746,56 @@ impl DiskWardenApp {
                 if action == GovernanceAction::VhdxCompactElevated {
                     has_vhdx_uac = true;
                 }
-                total_reclaim_est += node.reclaimable_bytes.max(node.disk_bytes);
+                // Reuse the executor's read-only selection, including lease and nested keep rules.
+                let space_preview = if live_locks.iter().any(|l| l.is_hard_blocker) {
+                    "阻断项不计入预计释放".into()
+                } else if matches!(action, GovernanceAction::FastPurge | GovernanceAction::SameVolumeTrash
+                    | GovernanceAction::RetainLatestN) {
+                    let preview = executor.execute_batch_with_context(
+                        &[GovernanceExecRequest { node: node.clone(), action, destination: None }],
+                        Some(&guard), true, ExecAuditContext { save_to_audit: false, ..Default::default() }
+                    );
+                    let item = &preview.items[0];
+                    if item.status != "dry_run" {
+                        has_hard_blocker = true;
+                        format!("已阻断 · {}", item.message)
+                    } else if action == GovernanceAction::SameVolumeTrash {
+                        let moved = item.before_disk_bytes.saturating_sub(item.after_disk_bytes);
+                        format!("预计暂存 {} · 净释放 0", format_bytes(moved))
+                    } else {
+                        total_reclaim_est = total_reclaim_est.saturating_add(preview.estimated_reclaim_bytes);
+                        preview.space_label()
+                    }
+                } else {
+                    match action {
+                        GovernanceAction::CursorKvPruneRebuild => "保留原库，另需新库空间".into(),
+                        GovernanceAction::RelocateJunction | GovernanceAction::SafeQuarantine =>
+                            "目标盘新增占用，全机净释放预计为 0".into(),
+                        _ if node.reclaimable_bytes == 0 => "预计释放待测".into(),
+                        _ => {
+                            total_reclaim_est = total_reclaim_est.saturating_add(node.reclaimable_bytes);
+                            format!("预计释放 {}", format_bytes(node.reclaimable_bytes))
+                        }
+                    }
+                };
 
                 let item_dest = if matches!(
                     action,
-                    GovernanceAction::RelocateJunction | GovernanceAction::SafeQuarantine
+                    GovernanceAction::RelocateJunction
+                        | GovernanceAction::SafeQuarantine
+                        | GovernanceAction::CursorKvPruneRebuild
                 ) && !dest.is_empty()
                 {
-                    let sub = node
-                        .name
-                        .chars()
-                        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                        .collect::<String>();
-                    Some(Path::new(&dest).join(sub).to_string_lossy().into_owned())
+                    if action == GovernanceAction::CursorKvPruneRebuild {
+                        Some(dest.clone())
+                    } else {
+                        let sub = node
+                            .name
+                            .chars()
+                            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                            .collect::<String>();
+                        Some(Path::new(&dest).join(sub).to_string_lossy().into_owned())
+                    }
                 } else {
                     None
                 };
@@ -534,6 +805,7 @@ impl DiskWardenApp {
                     action,
                     destination: item_dest,
                     live_locks,
+                    space_preview,
                 });
             }
 
@@ -561,8 +833,10 @@ impl DiskWardenApp {
             "正在执行空间治理策略...".into()
         });
         let cfg = self.config.clone();
-        let rules = self.rules_cfg.clone();
-        let gcfg = self.guardian_cfg.clone();
+        let (rules, gcfg) = match cfg.load_rules_strict().and_then(|r| cfg.load_guardian_config_strict().map(|g| (r,g))) {
+            Ok(v) => v,
+            Err(e) => { self.busy_label = None; self.set_simple_toast(e, ACCENT_ROSE); return; }
+        };
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
 
@@ -602,37 +876,66 @@ impl DiskWardenApp {
     }
 
     pub fn start_guardian_sweep(&mut self, ctx: &egui::Context, dry_run: bool) {
-        self.busy_label = Some(if dry_run {
-            "守护演练中 (L0 自动直清 Dry-Run)...".into()
-        } else {
-            "正在执行应用内守护巡检 (仅自动直清 L0)...".into()
+        self.start_guardian_sweep_with_mode(ctx, dry_run, GuardianScanMode::HistoryFirst);
+    }
+
+    pub fn start_guardian_sweep_with_mode(
+        &mut self,
+        ctx: &egui::Context,
+        dry_run: bool,
+        mode: GuardianScanMode,
+    ) {
+        self.check_external_rules_sync(true);
+        let settings = self.config.load_guardian_config_strict()
+            .and_then(|cfg| self.config.load_rules_strict().map(|rules| (cfg, rules)));
+        let (cfg, rules) = match settings {
+            Ok(v) => v,
+            Err(e) => { self.set_simple_toast(e, ACCENT_ROSE); return; }
+        };
+        if !dry_run && !cfg.auto_purge_l0 {
+            self.set_simple_toast("当前仅监测。可先演练，启用并保存直清设置后再执行。", ACCENT_AMBER);
+            return;
+        }
+        self.busy_label = Some(match (dry_run, mode) {
+            (true, GuardianScanMode::ForceFullScan) => "守护全量探索演练中 (Dry-Run)...".into(),
+            (true, _) => "历史优先守护演练中 (免全盘扫 Dry-Run)...".into(),
+            (false, GuardianScanMode::ForceFullScan) => "正在执行轻量 L0 全量探索守护...".into(),
+            (false, _) => "正在按历史清理目录优先执行守护 (免全盘扫)...".into(),
         });
-        let guardian = InAppGuardian::new(
-            self.config.clone(),
-            self.rules_cfg.clone(),
-            self.guardian_cfg.clone(),
-        );
+        let guardian = InAppGuardian::new(self.config.clone(), rules, cfg);
+        let pref_drives: Vec<String> = self.drive_filter.clone().into_iter().collect();
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
         thread::spawn(move || {
-            let rec = guardian.run_once("manual", dry_run);
+            let rec = guardian.run_once_with_options(
+                "manual",
+                dry_run,
+                &[
+                    RingKind::AgentState,
+                    RingKind::AgentSprawl,
+                    RingKind::PatternAndCaches,
+                    RingKind::ModelHub,
+                ],
+                mode,
+                &pref_drives,
+            );
             let _ = tx.send(BgEvent::GuardianManualDone(rec));
             ctx_c.request_repaint();
         });
     }
 
     pub fn start_restore_trash(&mut self, ctx: &egui::Context, trash_id: String) {
-        self.busy_label = Some("正在 1 秒原路撤销还原...".into());
+        self.busy_label = Some("正在核对备份并恢复...".into());
         let db = self.config.history_db_path();
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
         thread::spawn(move || {
             let audit = AuditStore::new(db);
             let (res, rep) = restore_from_same_volume_trash_audited(&trash_id, &audit, "trash_restore");
-            let msg_res = res.map(|r| format!("已原路还原 {} -> {}", r.name, r.original_path));
+            let msg_res = trash_result(&rep, res.map(|_| ()));
             let _ = tx.send(BgEvent::TrashOpDone {
                 result: msg_res,
-                operation_id: Some(rep.operation_id),
+                operation_id: rep.audit_error.is_none().then_some(rep.operation_id),
             });
             ctx_c.request_repaint();
         });
@@ -646,11 +949,10 @@ impl DiskWardenApp {
         thread::spawn(move || {
             let audit = AuditStore::new(db);
             let (res, rep) = purge_same_volume_trash_entry_audited(&trash_id, &audit, "trash_purge");
-            let msg_res =
-                res.map(|(r, b)| format!("已永久销毁 {}（释放 {}）", r.name, format_bytes(b)));
+            let msg_res = trash_result(&rep, res.map(|_| ()));
             let _ = tx.send(BgEvent::TrashOpDone {
                 result: msg_res,
-                operation_id: Some(rep.operation_id),
+                operation_id: rep.audit_error.is_none().then_some(rep.operation_id),
             });
             ctx_c.request_repaint();
         });
@@ -665,12 +967,11 @@ impl DiskWardenApp {
             let audit = AuditStore::new(db);
             let (out, rep) = purge_expired_trash_audited(&audit, false, "trash_purge_expired");
             let _ = tx.send(BgEvent::TrashOpDone {
-                result: Ok(format!(
-                    "已清理 {} 项到期暂存备份，释放 {}",
-                    out.count,
-                    format_bytes(out.freed_bytes)
-                )),
-                operation_id: Some(rep.operation_id),
+                result: trash_result(&rep, match out.errors.first() {
+                    Some(reason) => Err(format!("已处理 {} 项，{} 项异常。{}", out.count, out.errors.len(), reason)),
+                    None => Ok(()),
+                }),
+                operation_id: rep.audit_error.is_none().then_some(rep.operation_id),
             });
             ctx_c.request_repaint();
         });
@@ -779,7 +1080,7 @@ impl DiskWardenApp {
         });
     }
 
-    fn poll_bg_events(&mut self, ctx: &egui::Context) {
+    pub fn poll_bg_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 BgEvent::RingPartialDone {
@@ -793,29 +1094,41 @@ impl DiskWardenApp {
                     rep.ring_summaries.push(summary);
                     rep.nodes.retain(|n| n.ring != ring);
                     rep.nodes.extend(nodes);
-                    rep.total_disk_bytes = rep.ring_summaries.iter().map(|s| s.total_disk_bytes).sum();
-                    rep.total_reclaimable_bytes = rep
-                        .ring_summaries
-                        .iter()
-                        .map(|s| s.total_reclaimable_bytes)
-                        .sum();
-                    rep.total_l0_reclaimable_bytes =
-                        rep.ring_summaries.iter().map(|s| s.l0_bytes).sum();
-                    rep.total_l2_reclaimable_bytes =
-                        rep.ring_summaries.iter().map(|s| s.l2_bytes).sum();
-                    rep.total_l3_protected_bytes =
-                        rep.ring_summaries.iter().map(|s| s.l3_bytes).sum();
+                    crate::domains::recompute_report_summaries(rep);
                 }
                 BgEvent::FullScanDone(rep) => {
                     self.scanning = false;
+                    self.scanning_history = false;
                     invalidate_path_exists_cache();
                     self.drives = rep.drives.clone();
                     self.prune_stale_drive_filter();
-                    if let Ok(json) = serde_json::to_string(&rep) {
-                        let _ = std::fs::write(self.config.data_dir.join("v3_scan_snapshot.json"), json);
-                    }
                     self.gov_report = Some(rep);
+                    self.persist_gov_snapshot();
+                    self.refresh_history_and_trash();
                     self.selected_nodes.clear();
+                }
+                BgEvent::HistoryScanDone {
+                    report,
+                    probed_count,
+                    hit_count,
+                } => {
+                    self.scanning = false;
+                    self.scanning_history = false;
+                    invalidate_path_exists_cache();
+                    let dur = report.duration_seconds;
+                    self.drives = report.drives.clone();
+                    self.prune_stale_drive_filter();
+                    self.gov_report = Some(report);
+                    self.persist_gov_snapshot();
+                    self.refresh_history_and_trash();
+                    self.selected_nodes.clear();
+                    self.set_simple_toast(
+                        format!(
+                            "历史目录快扫完成（{:.2}s）：定向复查 {probed_count} 个历史热点，命中 {hit_count} 项（已免全盘扫描）",
+                            dur
+                        ),
+                        ACCENT_EMERALD_TEXT,
+                    );
                 }
                 BgEvent::PreflightDone(modal) => {
                     self.busy_label = None;
@@ -830,23 +1143,60 @@ impl DiskWardenApp {
                     let gr_id = diff.guardian_run_id.clone();
                     self.set_op_toast(
                         format!(
-                            "{label}：预计/实际释放 {} ({} 项)",
-                            format_bytes(diff.total_saved_disk_bytes.max(0) as u64),
-                            diff.items.len()
+                            "{label} · {} · {} 项{}",
+                            diff.space_label(), diff.items.len(),
+                            diff.audit_error.as_ref().map(|e|format!(" · 审计失败：{e}")).unwrap_or_default()
                         ),
-                        ACCENT_EMERALD_TEXT,
+                        if diff.audit_error.is_some() || diff.counts().2 > 0 { ACCENT_ROSE } else { ACCENT_EMERALD_TEXT },
                         Some(op_id),
                         gr_id,
                     );
                     if !diff.dry_run {
-                        self.start_full_scan(ctx);
+                        // 零目录遍历：仅 1ms 刷新分区水位 + 纯内存按 DiffReport 本地更新节点快照，不再触发全盘扫描！
+                        self.refresh_drives_zero_scan();
+                        let fresh_drives = self.drives.clone();
+                        let audit = AuditStore::new(self.config.history_db_path());
+                        let hist = audit.list_all_history_targets(500);
+                        if let Some(rep) = self.gov_report.as_mut() {
+                            apply_diff_report_to_cached_report(rep, &diff, fresh_drives);
+                            annotate_report_with_history(rep, &hist);
+                        }
+                        self.persist_gov_snapshot();
                     }
                 }
                 BgEvent::GuardianTick(tick) => {
-                    self.drives = tick.drives;
+                    // 外部更新与脏草稿冲突时放弃过期草稿，避免撤权后再次提交旧开关。
+                    if self.guardian_cfg != tick.effective_config {
+                        if self.guardian_draft != self.guardian_cfg {
+                            self.set_simple_toast("守护策略已在外部更改，过期草稿已撤销。请重新核对授权。", ACCENT_AMBER);
+                        }
+                        self.guardian_draft = tick.effective_config.clone();
+                    }
+                    self.guardian_cfg = tick.effective_config;
+                    if let Some(warning) = tick.warning {
+                        self.set_simple_toast(warning, ACCENT_AMBER);
+                    }
+                    self.drives = tick.drives.clone();
                     self.prune_stale_drive_filter();
+                    if let Some(rep) = self.gov_report.as_mut() {
+                        rep.drives = tick.drives;
+                    }
                     if let Some(rec) = tick.run_record {
                         self.refresh_history_and_trash();
+                        if !rec.dry_run {
+                            if let Some(op_id) = rec.operation_id.as_deref() {
+                                let audit = AuditStore::new(self.config.history_db_path());
+                                if let Some(diff) = audit.get_diff_report(op_id) {
+                                    let fresh_drives = self.drives.clone();
+                                    let hist = audit.list_all_history_targets(500);
+                                    if let Some(rep) = self.gov_report.as_mut() {
+                                        apply_diff_report_to_cached_report(rep, &diff, fresh_drives);
+                                        annotate_report_with_history(rep, &hist);
+                                    }
+                                    self.persist_gov_snapshot();
+                                }
+                            }
+                        }
                         self.set_op_toast(
                             format!("应用内守护已自动运行：{}", rec.summary),
                             ACCENT_EMERALD_TEXT,
@@ -865,7 +1215,20 @@ impl DiskWardenApp {
                         Some(rec.run_id.clone()),
                     );
                     if !rec.dry_run {
-                        self.start_full_scan(ctx);
+                        // 零全盘重扫：刷新分区水位 + 按守护审计记录本地增量更新视图
+                        self.refresh_drives_zero_scan();
+                        if let Some(op_id) = rec.operation_id.as_deref() {
+                            let audit = AuditStore::new(self.config.history_db_path());
+                            if let Some(diff) = audit.get_diff_report(op_id) {
+                                let fresh_drives = self.drives.clone();
+                                let hist = audit.list_all_history_targets(500);
+                                if let Some(rep) = self.gov_report.as_mut() {
+                                    apply_diff_report_to_cached_report(rep, &diff, fresh_drives);
+                                    annotate_report_with_history(rep, &hist);
+                                }
+                            }
+                        }
+                        self.persist_gov_snapshot();
                     }
                 }
                 BgEvent::TrashOpDone {
@@ -874,10 +1237,12 @@ impl DiskWardenApp {
                 } => {
                     self.busy_label = None;
                     self.refresh_history_and_trash();
+                    // Even a partial failure can change the actual drive balance.
+                    self.refresh_drives_zero_scan();
+                    self.persist_gov_snapshot();
                     match result {
                         Ok(msg) => {
                             self.set_op_toast(msg, ACCENT_EMERALD_TEXT, operation_id, None);
-                            self.start_full_scan(ctx);
                         }
                         Err(e) => self.set_op_toast(e, ACCENT_ROSE_TEXT, operation_id, None),
                     }
@@ -887,13 +1252,18 @@ impl DiskWardenApp {
                     self.refresh_history_and_trash();
                     match res {
                         Ok(d) => {
+                            self.refresh_drives_zero_scan();
+                            self.persist_gov_snapshot();
                             self.set_op_toast(
-                                format!("操作完成：{}（{}）", d.effective_title(), d.operation_id),
+                                format!(
+                                    "操作完成：{}（{} · 已刷新分区水位，如需更新目录体积可点「历史目录快扫」）",
+                                    d.effective_title(),
+                                    d.operation_id
+                                ),
                                 ACCENT_EMERALD_TEXT,
                                 Some(d.operation_id),
                                 None,
                             );
-                            self.start_full_scan(ctx);
                         }
                         Err(e) => self.set_simple_toast(e, ACCENT_ROSE_TEXT),
                     }
@@ -957,11 +1327,14 @@ impl DiskWardenApp {
         match tab {
             ActiveTab::AuditHistory | ActiveTab::TrashBackup => self.refresh_history_and_trash(),
             ActiveTab::GuardianRules => {
+                self.check_external_rules_sync(true);
                 self.refresh_history_and_trash();
                 self.skill_targets = list_skill_targets();
             }
             ActiveTab::Archive => self.refresh_archive(ctx),
-            ActiveTab::Rings => {}
+            ActiveTab::Rings => {
+                self.check_external_rules_sync(true);
+            }
         }
     }
 
@@ -1161,13 +1534,7 @@ impl DiskWardenApp {
 
         let audit_cnt = self.history_total_count.max(self.history_items.len());
         let audit_badge = (audit_cnt > 0).then_some(audit_cnt);
-        let staged_trash_cnt = self.staged_trash_count.max(
-            self.trash_entries
-                .iter()
-                .filter(|e| e.status == "staged")
-                .count(),
-        );
-        let trash_badge = (staged_trash_cnt > 0).then_some(staged_trash_cnt);
+        let trash_badge = (self.staged_trash_count > 0).then_some(self.staged_trash_count);
         let archive_badge = (self.archive_stats.session_count > 0)
             .then_some(self.archive_stats.session_count as usize);
 
@@ -1345,6 +1712,8 @@ impl DiskWardenApp {
                         .any(|d| d.level == WatermarkLevel::Warning);
                     let (dot_col, status_title, card_border) = if !self.guardian_cfg.enabled {
                         (TEXT_MUTED, "应用内守护已暂停", BORDER_SUBTLE)
+                    } else if !self.guardian_cfg.auto_purge_l0 {
+                        (ACCENT_AMBER, "仅监测水位", BORDER_SUBTLE)
                     } else if any_crit {
                         (
                             ACCENT_ROSE,
@@ -1652,6 +2021,7 @@ impl eframe::App for DiskWardenApp {
             self.titlebar_styled = apply_windows_dark_titlebar();
         }
         self.poll_bg_events(ctx);
+        self.check_external_rules_sync(false);
 
         // 1. 左侧可折叠主导航栏（贯通顶部到底部）
         self.render_left_sidebar(ctx);
@@ -1710,7 +2080,7 @@ impl eframe::App for DiskWardenApp {
                         Self::render_page_header(
                             ui,
                             "同盘暂存备份站",
-                            "各分区 .diskwarden-trash 48h 同盘安全暂存备份 · 1 秒无损原路撤销还原或永久销毁释放空间",
+                            "同盘暂存备份 · 核对后还原或永久销毁，销毁才释放空间",
                             |ui| {
                                 if btn_tip(
                                     ui.add(styled_btn(
@@ -1776,7 +2146,7 @@ impl eframe::App for DiskWardenApp {
                                     ),
                                     "增量同步 AI 会话归档",
                                     "增量抓取本机各 AI 客户端（Codex / Cursor / Claude Code / Antigravity / OpenCode / WorkBuddy 等）的历史对话，经 Zstd 压缩并写入本地 FTS5 全文检索库，仅处理变更源。",
-                                    "建议在压缩、迁移或清理第一环 AI 客户端目录前点击一次备份对话；同步后即可在本页离线检索或导出 Markdown。",
+                                    "建议在压缩、迁移或清理 C1 AI 客户端目录前点击一次备份对话；同步后即可在本页离线检索或导出 Markdown。",
                                     "当前有后台任务正在执行，请等待完成后再点击同步。",
                                 )
                                 .clicked()
@@ -1819,5 +2189,32 @@ pub fn run_gui(config: DiskWardenConfig) -> i32 {
             eprintln!("启动桌面 GUI 失败: {e}");
             1
         }
+    }
+}
+
+/// A successful file operation can be followed by an unsuccessful journal write.
+fn trash_result(report: &crate::models::DiffReport, action: Result<(), String>) -> Result<String, String> {
+    match (action, &report.audit_error) {
+        (Ok(()), None) => Ok(report.effective_summary()),
+        (Ok(()), Some(_)) => Err(format!("{}。请勿重复执行", report.effective_summary())),
+        (Err(reason), Some(e)) => Err(format!("{reason} · 审计写入失败：{e}，请先核对双方路径")),
+        (Err(reason), None) => Err(reason),
+    }
+}
+
+#[cfg(test)]
+mod trash_feedback_tests {
+    use super::trash_result;
+    use crate::models::DiffReport;
+
+    #[test]
+    fn completed_restore_with_failed_audit_is_a_warning() {
+        let mut report = DiffReport { summary: "已还原".into(), ..Default::default() };
+        assert_eq!(trash_result(&report, Ok(())).unwrap(), "已还原");
+        report.audit_error = Some("db unavailable".into());
+        let warning = trash_result(&report, Ok(())).unwrap_err();
+        assert!(warning.contains("已还原") && warning.contains("请勿重复执行"));
+        let failed = trash_result(&report, Err("冲突".into())).unwrap_err();
+        assert!(failed.contains("冲突") && failed.contains("db unavailable"));
     }
 }

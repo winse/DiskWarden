@@ -81,6 +81,7 @@ pub fn open_readonly(path: &Path) -> rusqlite::Result<Connection> {
 }
 
 fn inspect_hotspots(
+    db_path: &Path,
     con: &Connection,
     logical_bytes: u64,
     reclaimable_bytes: u64,
@@ -142,11 +143,23 @@ fn inspect_hotspots(
             } else {
                 top_parts.into_iter().take(2).collect::<Vec<_>>().join(" / ")
             };
-            summary = format!(
-                "空闲页仅 {}，主因为 {}；直接 VACUUM 无效，建议先在 Cursor 执行 GC Agent KV Blobs 或删除旧会话后再压缩",
-                format_bytes(reclaimable_bytes),
-                detail
-            );
+            let migrated_note = db_path
+                .parent()
+                .map(|p| p.join("agent-host-import-ledger.json").is_file())
+                .unwrap_or(false);
+            if migrated_note {
+                summary = format!(
+                    "空闲页仅 {}，主因为 {}；检测到 Cursor 3.x 已将历史迁移至 ~/.grok/agent-host-daemon（形成双份占用），切勿整文件删除以免丢失 ItemTable 登录与设置；⚠️ 注意：使用瘦身重建剥离 cursorDiskKV 后，传统 IDE 侧边栏将看不到旧对话（提示 Chat could not be loaded），全部已迁移内容需在 Cursor Agent Window 中查看",
+                    format_bytes(reclaimable_bytes),
+                    detail
+                );
+            } else {
+                summary = format!(
+                    "空闲页仅 {}，主因为 {}；直接 VACUUM 无效，切勿整文件删除以免丢失 ItemTable 设置，建议先在 Cursor 执行 GC Agent KV Blobs 或删除旧会话后再压缩",
+                    format_bytes(reclaimable_bytes),
+                    detail
+                );
+            }
         }
         return (breakdown, summary);
     }
@@ -225,17 +238,42 @@ fn inspect_hotspots(
                 estimated_bytes: v2_bytes.max(0) as u64,
             });
         }
+        let has_sensitive_tables = tables.contains("credential")
+            || tables.contains("env_secret")
+            || tables.contains("account");
+        let cred_guard = if has_sensitive_tables {
+            "（⚠️ 含 account/credential/env_secret 表，严禁整文件删除，仅可清理旧会话表后 VACUUM）"
+        } else {
+            ""
+        };
         if v1_rows > 0 && v2_rows > 0 {
             if v1_bytes > 0 && v2_bytes > 0 {
                 summary = format!(
-                    "检测到 V1 (part: {}) 与 V2 (session_message: {}) 双表并存，确认不再回退旧版后可清理 V1 表再 VACUUM",
+                    "检测到 V1 (part: {}) 与 V2 (session_message: {}) 双表并存，确认不再回退旧版后可清理 V1 表再 VACUUM{cred_guard}",
                     format_bytes(v1_bytes as u64),
                     format_bytes(v2_bytes as u64)
                 );
             } else {
-                summary = "检测到 V1 (session/part) 与 V2 (session_v2/session_message) 双表并存".into();
+                summary = format!(
+                    "检测到 V1 (session/part) 与 V2 (session_v2/session_message) 双表并存{cred_guard}"
+                );
             }
+        } else if has_sensitive_tables && logical_bytes >= 50 * 1024 * 1024 {
+            summary = format!(
+                "OpenCode 核心数据库（{}）{cred_guard}",
+                format_bytes(logical_bytes)
+            );
         }
+        return (breakdown, summary);
+    }
+
+    // 4) 通用高空洞率 SQLite 提示（如 Cursor ai-code-tracking.db 99.8% freelist）
+    if summary.is_empty() && reclaimable_ratio >= 0.5 && reclaimable_bytes >= 10 * 1024 * 1024 {
+        summary = format!(
+            "空闲页空洞率高达 {:.1}%（可回收 {}），执行 SQLite 原地 VACUUM 可立即大幅瘦身",
+            reclaimable_ratio * 100.0,
+            format_bytes(reclaimable_bytes)
+        );
     }
 
     (breakdown, summary)
@@ -292,7 +330,7 @@ pub fn diagnose_sqlite(path: &Path) -> SqliteHealth {
     let reclaimable_ratio = ((reclaimable_bytes as f64 / denom as f64) * 10000.0).round() / 10000.0;
 
     let (table_breakdown, diagnosis_summary) =
-        inspect_hotspots(&con, logical_bytes, reclaimable_bytes, reclaimable_ratio);
+        inspect_hotspots(path, &con, logical_bytes, reclaimable_bytes, reclaimable_ratio);
 
     SqliteHealth {
         path: path.to_string_lossy().into_owned(),

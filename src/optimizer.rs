@@ -2,8 +2,8 @@ use crate::config::DiskWardenConfig;
 use crate::diff_store::DiffStore;
 use crate::models::{AffectedPathDetail, DiffItem, DiffReport, OptimizationTarget, PreflightReport};
 use crate::platform_fs::{
-    create_directory_junction, get_dir_size_info, get_file_size_info, is_reparse_point,
-    is_windows, move_path_cross_volume, remove_directory_junction,
+    create_directory_junction, decode_windows_oem_output, get_dir_size_info, get_file_size_info,
+    is_reparse_point, is_windows, move_path_cross_volume, remove_directory_junction,
 };
 use crate::preflight::PreflightGuard;
 use chrono::Utc;
@@ -138,13 +138,6 @@ impl InPlaceOptimizer {
         let tot_b_disk: u64 = items.iter().map(|i| i.before_disk_bytes).sum();
         let tot_a_log: u64 = items.iter().map(|i| i.after_logical_bytes).sum();
         let tot_a_disk: u64 = items.iter().map(|i| i.after_disk_bytes).sum();
-        let tot_saved = tot_b_disk as i64 - tot_a_disk as i64;
-        let tot_pct = if tot_b_disk > 0 {
-            ((tot_saved as f64 / tot_b_disk as f64) * 10000.0).round() / 100.0
-        } else {
-            0.0
-        };
-
         let mut report = DiffReport {
             operation_id: op_id,
             created_at: Utc::now().to_rfc3339(),
@@ -153,8 +146,6 @@ impl InPlaceOptimizer {
             total_before_disk_bytes: tot_b_disk,
             total_after_logical_bytes: tot_a_log,
             total_after_disk_bytes: tot_a_disk,
-            total_saved_disk_bytes: tot_saved,
-            total_saved_percent: tot_pct,
             total_duration_seconds: total_duration,
             items,
             source: source.to_string(),
@@ -163,10 +154,38 @@ impl InPlaceOptimizer {
             summary: String::new(),
             guardian_run_id: None,
             related_operation_id,
+            ..Default::default()
         };
+        report.account_space();
         report.summary = report.effective_summary();
+        let history_ctx = if !dry_run && save_audit {
+            let audit = crate::foundation::audit_store::AuditStore::new(
+                self.config.history_db_path(),
+            );
+            let rules = self.config.load_rules();
+            audit.ensure_history_backfilled(&rules);
+            Some((audit, rules))
+        } else {
+            None
+        };
         if save_audit {
-            let _ = self.diff_store.save_report(&report);
+            if let Err(e) = self.diff_store.save_report(&report) {
+                report.audit_error = Some(e.to_string());
+                report.summary.push_str(&format!(" · 审计写入失败：{e}，请核对已执行项"));
+            }
+        }
+        if let Some((audit, rules)) = history_ctx {
+            for item in &report.items {
+                if item.status == "success" {
+                    if let Some(up) = crate::foundation::history_index::upsert_from_diff_item(
+                        item,
+                        &rules,
+                        &report.created_at,
+                    ) {
+                        let _ = audit.record_cleaned_history_target(&up);
+                    }
+                }
+            }
         }
         Ok(report)
     }
@@ -192,6 +211,15 @@ impl InPlaceOptimizer {
                     path: item.path.clone(),
                     tool_id: item.tool_id.clone(),
                     strategy: "ntfs_decompress".into(),
+                    destination: None,
+                    clear_children_only: false,
+                    estimated_bytes: None,
+                });
+            } else if item.strategy == "ntfs_lzx_compress" {
+                undo_targets.push(OptimizationTarget {
+                    path: item.path.clone(),
+                    tool_id: item.tool_id.clone(),
+                    strategy: "ntfs_lzx_decompress".into(),
                     destination: None,
                     clear_children_only: false,
                     estimated_bytes: None,
@@ -331,6 +359,8 @@ impl InPlaceOptimizer {
             target.strategy.as_str(),
             "ntfs_compress"
                 | "ntfs_decompress"
+                | "ntfs_lzx_compress"
+                | "ntfs_lzx_decompress"
                 | "safe_quarantine"
                 | "restore_quarantine"
                 | "relocate_junction"
@@ -399,6 +429,7 @@ impl InPlaceOptimizer {
                     target_path: target.destination.clone(),
                     note: dry_msg.into(),
                 }],
+                ..Default::default()
             };
         }
 
@@ -422,6 +453,44 @@ impl InPlaceOptimizer {
                     status = "failed".into();
                 }
                 message = msg;
+            }
+            "ntfs_lzx_compress" => {
+                match crate::foundation::executor::lzx_compress::execute_ntfs_lzx_compress(
+                    path,
+                    &[],
+                    168,
+                    true,
+                    false,
+                ) {
+                    Ok(res) => {
+                        if res.failed_batches > 0 && res.saved_bytes == 0 {
+                            status = "failed".into();
+                        }
+                        message = res.message;
+                    }
+                    Err(e) => {
+                        status = "failed".into();
+                        message = format!("NTFS LZX 压缩失败: {e}");
+                    }
+                }
+            }
+            "ntfs_lzx_decompress" => {
+                match crate::foundation::executor::lzx_compress::execute_ntfs_lzx_decompress(
+                    path,
+                    &[],
+                    false,
+                ) {
+                    Ok(res) => {
+                        if res.failed_batches > 0 && res.after_disk_bytes <= res.before_disk_bytes {
+                            status = "failed".into();
+                        }
+                        message = res.message;
+                    }
+                    Err(e) => {
+                        status = "failed".into();
+                        message = format!("NTFS LZX 解压还原失败: {e}");
+                    }
+                }
             }
             "sqlite_vacuum" => match run_sqlite_vacuum(path) {
                 Ok(msg) => message = msg,
@@ -508,7 +577,10 @@ impl InPlaceOptimizer {
             match target.strategy.as_str() {
                 "direct_delete" | "purge_quarantine" => "deleted",
                 "safe_quarantine" => "trashed",
-                "restore_quarantine" | "restore_junction" | "ntfs_decompress" => "restored",
+                "restore_quarantine"
+                | "restore_junction"
+                | "ntfs_decompress"
+                | "ntfs_lzx_decompress" => "restored",
                 _ => "updated",
             }
         };
@@ -550,6 +622,7 @@ impl InPlaceOptimizer {
                 target_path: detail_target,
                 note: message,
             }],
+            ..Default::default()
         }
     }
 
@@ -720,6 +793,44 @@ impl InPlaceOptimizer {
     }
 }
 
+/// 从 Windows `compact.exe` 的完整输出中提取尾部汇总段落并压缩多余空白行，
+/// 避免将冗长逐目录过程日志（如“设置目录.../正在压缩...”）截断展示在审计详情中。
+pub fn summarize_compact_output(raw_text: &str) -> String {
+    let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut paragraphs: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in normalized.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(trimmed);
+        }
+    }
+    if !current.is_empty() {
+        paragraphs.push(current);
+    }
+    let Some(last) = paragraphs.last() else {
+        return String::new();
+    };
+    last.join(" ").chars().take(240).collect()
+}
+
+fn collapse_console_lines(raw_text: &str, max_chars: usize) -> String {
+    let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+    normalized
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
 fn run_windows_compact(path: &Path, compress: bool) -> (bool, String) {
     if !is_windows() {
         return (false, "当前操作系统不支持 Windows NTFS compact 命令".into());
@@ -743,20 +854,26 @@ fn run_windows_compact(path: &Path, compress: bool) -> (bool, String) {
             } else {
                 "NTFS 解压还原完成"
             };
-            let txt = String::from_utf8_lossy(&out.stdout);
-            (true, format!("{action}: {}", txt.trim().chars().take(180).collect::<String>()))
+            let decoded = decode_windows_oem_output(&out.stdout);
+            let summary = summarize_compact_output(&decoded);
+            if summary.is_empty() {
+                (true, action.to_string())
+            } else {
+                (true, format!("{action}: {summary}"))
+            }
         }
         Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let msg = if err.trim().is_empty() { stdout.trim() } else { err.trim() };
+            let err = decode_windows_oem_output(&out.stderr);
+            let stdout = decode_windows_oem_output(&out.stdout);
+            let err_clean = collapse_console_lines(&err, 240);
+            let msg = if err_clean.is_empty() {
+                summarize_compact_output(&stdout)
+            } else {
+                err_clean
+            };
             (
                 false,
-                format!(
-                    "compact 返回错误码 {:?}: {}",
-                    out.status.code(),
-                    msg.chars().take(180).collect::<String>()
-                ),
+                format!("compact 返回错误码 {:?}: {}", out.status.code(), msg),
             )
         }
         Err(e) => (false, format!("调用 compact 失败: {e}")),
@@ -796,6 +913,67 @@ fn remove_path_safe(path: &Path) -> std::io::Result<()> {
         fs::remove_dir(path)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_summarize_compact_output_chinese_and_english() {
+        let zh_compress = "\r\n 设置目录 C:\\Users\\P16\\.local\\share\\opencode\\ 以压缩新文件 \r\n \
+            正在压缩 C:\\Users\\P16\\.local\\share\\opencode\\ 中的文件\r\n\r\n\r\n \
+            正在压缩 C:\\Users\\P16\\.local\\share\\opencode\\bin\\ 中的文件\r\n\r\n\r\n\
+            已压缩 3 个目录中的 4 个文件。\r\n\
+            总共 12,004 字节的数据保存在 8,192 字节中。\r\n\
+            压缩率为 1.5 到 1。\r\n";
+        assert_eq!(
+            summarize_compact_output(zh_compress),
+            "已压缩 3 个目录中的 4 个文件。 总共 12,004 字节的数据保存在 8,192 字节中。 压缩率为 1.5 到 1。"
+        );
+
+        let zh_decompress = "\r\n 设置目录 C:\\tmp\\ 不压缩新文件 \r\n\r\n\
+            在目录 3 下的 4 个文件已解压缩。\r\n\r\n";
+        assert_eq!(
+            summarize_compact_output(zh_decompress),
+            "在目录 3 下的 4 个文件已解压缩。"
+        );
+
+        let en_compress = "\r\n Setting the directory C:\\tmp\\ to compress new files [OK]\r\n\r\n\
+            4 files within 3 directories were compressed.\r\n\
+            12,004 total bytes of data are stored in 8,192 bytes.\r\n\
+            The compression ratio is 1.5 to 1.\r\n";
+        assert_eq!(
+            summarize_compact_output(en_compress),
+            "4 files within 3 directories were compressed. 12,004 total bytes of data are stored in 8,192 bytes. The compression ratio is 1.5 to 1."
+        );
+
+        assert_eq!(summarize_compact_output("   \r\n  "), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_run_windows_compact_no_mojibake_on_temp_dir() {
+        let td = tempfile::tempdir().expect("create tempdir");
+        let sub = td.path().join("sub");
+        fs::create_dir_all(&sub).expect("create subdir");
+        fs::write(td.path().join("a.txt"), "hello world ".repeat(512)).expect("write a.txt");
+        fs::write(sub.join("b.txt"), "diskwarden ".repeat(512)).expect("write b.txt");
+
+        let (ok_c, msg_c) = run_windows_compact(td.path(), true);
+        assert!(ok_c, "compact /c failed: {msg_c}");
+        assert!(msg_c.starts_with("NTFS 压缩完成:"), "unexpected msg: {msg_c}");
+        assert!(!msg_c.contains('\u{fffd}'), "mojibake found: {msg_c}");
+        assert!(!msg_c.contains("Ŀ¼"), "gbk-as-utf8 mojibake found: {msg_c}");
+        assert!(!msg_c.contains('\n') && !msg_c.contains('\r'), "uncollapsed newlines: {msg_c}");
+
+        let (ok_u, msg_u) = run_windows_compact(td.path(), false);
+        assert!(ok_u, "compact /u failed: {msg_u}");
+        assert!(msg_u.starts_with("NTFS 解压还原完成:"), "unexpected msg: {msg_u}");
+        assert!(!msg_u.contains('\u{fffd}'), "mojibake found: {msg_u}");
+        assert!(!msg_u.contains("Ŀ¼"), "gbk-as-utf8 mojibake found: {msg_u}");
+        assert!(!msg_u.contains('\n') && !msg_u.contains('\r'), "uncollapsed newlines: {msg_u}");
+    }
 }
 
 fn run_sqlite_vacuum(db_path: &Path) -> Result<String, String> {

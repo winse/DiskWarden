@@ -83,13 +83,7 @@ pub fn ring_color(ring: RingKind) -> Color32 {
 }
 
 pub fn ring_badge_letter(ring: RingKind) -> &'static str {
-    match ring {
-        RingKind::AgentState => "R1",
-        RingKind::AgentSprawl => "R2",
-        RingKind::PatternAndCaches => "R3",
-        RingKind::ModelHub => "R4",
-        RingKind::ContainerVhdx => "R5",
-    }
+    ring.badge_code()
 }
 
 pub fn tier_badge_style(tier: RestoreCostTier) -> (Color32, Color32, &'static str) {
@@ -172,12 +166,14 @@ pub fn action_badge_style(a: GovernanceAction) -> (Color32, Color32) {
         }
         GovernanceAction::SafeQuarantine => (ACCENT_BLUE_BG, ACCENT_BLUE_TEXT),
         GovernanceAction::RelocateJunction => (ACCENT_VIOLET_BG, ACCENT_VIOLET_TEXT),
-        GovernanceAction::SqliteVacuum | GovernanceAction::VhdxCompactElevated => {
+        GovernanceAction::SqliteVacuum
+        | GovernanceAction::CursorKvPruneRebuild
+        | GovernanceAction::VhdxCompactElevated => {
             (ACCENT_AMBER_BG, ACCENT_AMBER_TEXT)
         }
-        GovernanceAction::NtfsCompress | GovernanceAction::GitWorktreePrune => {
-            (ACCENT_BLUE_BG, ACCENT_BLUE_TEXT)
-        }
+        GovernanceAction::NtfsCompress
+        | GovernanceAction::NtfsLzxCompress
+        | GovernanceAction::GitWorktreePrune => (ACCENT_BLUE_BG, ACCENT_BLUE_TEXT),
         GovernanceAction::ManualOnly => (BG_CONTROL, TEXT_MUTED),
     }
 }
@@ -186,7 +182,7 @@ pub fn strategy_label_str(s: &str) -> &'static str {
     match s {
         "fast_purge" | "direct_delete" => "极速直删",
         "same_volume_trash" => "同盘暂存备份",
-        "restore_same_volume_trash" => "暂存 1 秒还原",
+        "restore_same_volume_trash" => "暂存还原",
         "purge_same_volume_trash" => "销毁暂存备份",
         "purge_expired_trash" => "到期暂存清理",
         "retain_latest_n" => "保留最新 N 项裁剪",
@@ -195,7 +191,10 @@ pub fn strategy_label_str(s: &str) -> &'static str {
         "hardlink_dedup" => "同盘硬链接去重",
         "ntfs_compress" => "NTFS 透明压缩",
         "ntfs_decompress" => "NTFS 解压还原",
+        "ntfs_lzx_compress" => "NTFS LZX 高压冷压缩",
+        "ntfs_lzx_decompress" => "LZX 解压还原",
         "sqlite_vacuum" => "SQLite VACUUM",
+        "cursor_kv_prune_rebuild" => "Cursor 库瘦身重建",
         "vhdx_compact_elevated" => "VHDX UAC 紧缩",
         "git_worktree_prune" => "Worktree Prune",
         "restore_quarantine" => "隔离区还原",
@@ -207,6 +206,9 @@ pub fn strategy_label_str(s: &str) -> &'static str {
         "save_guardian_config" => "保存守护策略",
         "save_rules_config" => "保存清理规则",
         "export_builtin_rules" => "导出默认规则",
+        "agent_upsert_rule" => "AI 新增/更新规则",
+        "agent_toggle_rule" => "AI 启停规则",
+        "agent_remove_rule" => "AI 移除规则",
         "register_sandbox_lease" => "登记沙盒租约",
         "mark_keep_protected" => "写入永久保护",
         "archive_sync" => "归档增量同步",
@@ -240,6 +242,7 @@ pub fn status_badge_style(status: &str, undone: bool) -> (Color32, Color32, &'st
     match status {
         "success" => (ACCENT_EMERALD_BG, ACCENT_EMERALD_TEXT, "成功"),
         "dry_run" => (ACCENT_CYAN_BG, ACCENT_CYAN_TEXT, "演练"),
+        "partial" => (ACCENT_AMBER_BG, ACCENT_AMBER_TEXT, "部分完成"),
         "skipped" => (ACCENT_AMBER_BG, ACCENT_AMBER_TEXT, "已跳过"),
         "failed" => (ACCENT_ROSE_BG, ACCENT_ROSE_TEXT, "失败"),
         _ => (BG_CONTROL, TEXT_SECONDARY, "已完成"),
@@ -251,6 +254,10 @@ pub fn outcome_badge_style(outcome: &str) -> (Color32, Color32, &'static str) {
         "deleted" => (ACCENT_CYAN_BG, ACCENT_CYAN_TEXT, "已删除"),
         "purged" => (ACCENT_ROSE_BG, ACCENT_ROSE_TEXT, "已销毁"),
         "trashed" => (ACCENT_AMBER_BG, ACCENT_AMBER_TEXT, "已暂存"),
+        "staged_pending" => (ACCENT_AMBER_BG, ACCENT_AMBER_TEXT, "已移动，待核对"),
+        "restored_pending" => (ACCENT_AMBER_BG, ACCENT_AMBER_TEXT, "已还原，待核对"),
+        "needs_recovery" => (ACCENT_ROSE_BG, ACCENT_ROSE_TEXT, "待恢复"),
+        "partial" => (ACCENT_AMBER_BG, ACCENT_AMBER_TEXT, "部分处理"),
         "restored" => (ACCENT_EMERALD_BG, ACCENT_EMERALD_TEXT, "已还原"),
         "kept" => (ACCENT_VIOLET_BG, ACCENT_VIOLET_TEXT, "已保留"),
         "deduplicated" => (ACCENT_EMERALD_BG, ACCENT_EMERALD_TEXT, "已硬链去重"),

@@ -1,8 +1,10 @@
+pub(crate) mod accounting;
+
 use crate::config::DiskWardenConfig;
 use crate::domains::CleanupDomainProvider;
 use crate::foundation::discovery::{DiscoveredEnvironment, ModelHubLocation};
 use crate::foundation::fingerprint::{are_already_hardlinked, compute_fast_fingerprint};
-use crate::foundation::guard::SafetyGuard;
+use crate::foundation::guard::{NodeGuardContext, SafetyGuard};
 use crate::foundation::platform_fs::{
     format_bytes, is_reparse_point, normalize_path_key, same_volume, walk_tree_visit,
 };
@@ -17,11 +19,14 @@ use std::path::{Path, PathBuf};
 
 /// 默认参与跨工具三段指纹查重的最小大权重文件体积：256 MiB
 pub const DEFAULT_DEDUP_MIN_BYTES: u64 = 256 * 1024 * 1024;
+/// 模型下载中断残片（-partial / .incomplete）列入 L0 自动直清的默认最小冷却小时数（防止正在下载中的残片被误清）
+pub const DEFAULT_PARTIAL_MIN_AGE_HOURS: u64 = 2;
 
 /// 第四环：本地大模型与多模态权重中心（Ollama / HuggingFace / LM Studio / PyTorch / Whisper / ONNX + 跨工具三段指纹硬链接去重）
 pub struct ModelHubDomain {
     pub hubs_override: Option<Vec<ModelHubLocation>>,
     pub dedup_min_bytes: u64,
+    pub min_partial_age_hours: u64,
 }
 
 impl Default for ModelHubDomain {
@@ -29,6 +34,7 @@ impl Default for ModelHubDomain {
         Self {
             hubs_override: None,
             dedup_min_bytes: DEFAULT_DEDUP_MIN_BYTES,
+            min_partial_age_hours: DEFAULT_PARTIAL_MIN_AGE_HOURS,
         }
     }
 }
@@ -53,16 +59,34 @@ impl CleanupDomainProvider for ModelHubDomain {
         let mut nodes = Vec::new();
         let mut weight_candidates: Vec<(u64, PathBuf)> = Vec::new();
 
+        let mut inventory = accounting::Inventory::default();
+        let mut hubs: Vec<_> = hubs.iter().collect();
+        hubs.sort_by_cached_key(|h| crate::foundation::platform_fs::storage_path_key(&h.path));
+        let mut roots = HashSet::new();
         for hub in hubs {
-            if !hub.path.exists() || is_reparse_point(&hub.path) {
+            if !hub.path.exists() || is_reparse_point(&hub.path)
+                || !roots.insert(crate::foundation::platform_fs::storage_path_key(&hub.path)) {
                 continue;
             }
+            let first = nodes.len();
             match hub.kind.as_str() {
                 "ollama" => {
-                    nodes.extend(scan_ollama_hub(hub, rules, guard, now));
+                    nodes.extend(scan_ollama_hub(
+                        hub,
+                        rules,
+                        guard,
+                        now,
+                        self.min_partial_age_hours,
+                    ));
                 }
                 "huggingface" => {
-                    nodes.extend(scan_huggingface_hub(hub, rules, guard, now));
+                    nodes.extend(scan_huggingface_hub(
+                        hub,
+                        rules,
+                        guard,
+                        now,
+                        self.min_partial_age_hours,
+                    ));
                 }
                 _ => {
                     if let Some(n) = scan_generic_model_hub(hub, rules, guard, now) {
@@ -70,19 +94,485 @@ impl CleanupDomainProvider for ModelHubDomain {
                     }
                 }
             }
-            collect_large_weight_files(&hub.path, self.dedup_min_bytes, &mut weight_candidates);
+            if let Some(repo) = (first..nodes.len()).find(|&i| nodes[i].member_paths.is_empty()) {
+                inventory.collect(&hub.path, repo, self.dedup_min_bytes, &mut weight_candidates);
+            }
         }
 
         // 跨工具大权重三段 BLAKE3 指纹查重（同盘提供 hardlink_dedup，跨盘提示冗余副本）
-        nodes.extend(detect_duplicate_weights(
-            weight_candidates,
-            self.dedup_min_bytes,
-            guard,
+        // Prefer a live revision as the copy to keep when another suggestion removes an old one.
+        let removable: HashSet<_> = nodes.iter()
+            .filter(|n| n.effective_tier != RestoreCostTier::L3 && !n.has_hard_blocker())
+            .flat_map(|n| n.member_paths.iter())
+            .map(|p| normalize_path_key(Path::new(p)))
+            .collect();
+        nodes.extend(detect_duplicate_weights_with_preferences(
+            weight_candidates, guard, &removable,
         ));
 
+        inventory.finish(&mut nodes);
         nodes.sort_by(|a, b| b.disk_bytes.cmp(&a.disk_bytes));
         nodes
     }
+}
+
+/// 轻量 L0 专用扫描：仅探测 Ollama `-partial`/`.tmp` 与 HuggingFace `*.incomplete` 中断下载残片
+/// （跳过 manifest 解析、全仓库体积扫描、旧快照扫描与 256MB+ 大权重 BLAKE3 查重，零多余磁盘遍历）
+pub fn scan_model_hub_l0_only(
+    rules: &RulesConfig,
+    env: &DiscoveredEnvironment,
+    guard: &SafetyGuard,
+    min_partial_age_hours: u64,
+) -> Vec<GovernanceNode> {
+    let now = now_unix_secs();
+    let mut nodes = Vec::new();
+    for hub in &env.model_hubs {
+        if !hub.path.exists() || is_reparse_point(&hub.path) {
+            continue;
+        }
+        match hub.kind.as_str() {
+            "ollama" => {
+                if let Some(n) = scan_ollama_partials_fast(
+                    &hub.path,
+                    rules,
+                    guard,
+                    now,
+                    min_partial_age_hours,
+                ) {
+                    nodes.push(n);
+                }
+            }
+            "huggingface" => {
+                if let Some(n) = scan_hf_incompletes_fast(
+                    &hub.path,
+                    rules,
+                    guard,
+                    now,
+                    min_partial_age_hours,
+                ) {
+                    nodes.push(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    nodes
+}
+
+/// 极速单目录探测 Ollama 下载中断残片（仅枚举 `blobs/` 中 `-partial` / `.tmp`，不读 manifest、不算全库体积）
+pub fn scan_ollama_partials_fast(
+    hub_or_blobs_path: &Path,
+    rules: &RulesConfig,
+    guard: &SafetyGuard,
+    now: f64,
+    min_partial_age_hours: u64,
+) -> Option<GovernanceNode> {
+    let (hub_path, blobs_dir) = if hub_or_blobs_path
+        .file_name()
+        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("blobs"))
+        .unwrap_or(false)
+    {
+        (
+            hub_or_blobs_path
+                .parent()
+                .unwrap_or(hub_or_blobs_path)
+                .to_path_buf(),
+            hub_or_blobs_path.to_path_buf(),
+        )
+    } else {
+        (hub_or_blobs_path.to_path_buf(), hub_or_blobs_path.join("blobs"))
+    };
+    if !blobs_dir.is_dir() || is_reparse_point(&blobs_dir) {
+        return None;
+    }
+    let mut orphan_partial: Vec<(PathBuf, u64, f64)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&blobs_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() || is_reparse_point(&p) {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname.contains("-partial") || fname.ends_with(".tmp") {
+                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let mt = shallow_mtime(&p);
+                orphan_partial.push((p, sz, mt));
+            }
+        }
+    }
+    build_ollama_partial_node(
+        &hub_path,
+        &blobs_dir,
+        orphan_partial,
+        rules,
+        guard,
+        now,
+        min_partial_age_hours,
+    )
+}
+
+/// 极速单目录探测 HuggingFace `*.incomplete` 中断下载残片（仅检查各仓库 `blobs/*.incomplete`，不扫 snapshots 和大权重）
+pub fn scan_hf_incompletes_fast(
+    hub_path: &Path,
+    rules: &RulesConfig,
+    guard: &SafetyGuard,
+    now: f64,
+    min_partial_age_hours: u64,
+) -> Option<GovernanceNode> {
+    try_scan_hf_incompletes(hub_path, rules, guard, now, min_partial_age_hours)
+        .ok().flatten()
+}
+
+/// A failed enumeration is not evidence that the last incomplete file disappeared.
+pub(crate) fn try_scan_hf_incompletes(
+    hub_path: &Path,
+    rules: &RulesConfig,
+    guard: &SafetyGuard,
+    now: f64,
+    min_partial_age_hours: u64,
+) -> std::io::Result<Option<GovernanceNode>> {
+    if is_reparse_point(hub_path) {
+        return Err(std::io::Error::other("仓库路径已变更"));
+    }
+    let rd = match fs::read_dir(hub_path) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut incomplete_files = Vec::new();
+    for entry in rd {
+        let entry = entry?;
+        let repo_dir = entry.path();
+        if !entry.file_type()?.is_dir() || is_reparse_point(&repo_dir) { continue; }
+        let repo_name = entry.file_name().to_string_lossy().into_owned();
+        if !["models--", "datasets--", "spaces--"].iter().any(|p| repo_name.starts_with(p)) {
+            continue;
+        }
+        let blobs = repo_dir.join("blobs");
+        if is_reparse_point(&blobs) { continue; }
+        let entries = match fs::read_dir(blobs) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for be in entries {
+            let be = be?;
+            let bp = be.path();
+            if be.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".incomplete")
+                && be.file_type()?.is_file() && !is_reparse_point(&bp)
+            {
+                let mt = shallow_mtime(&bp);
+                let size = be.metadata()?.len();
+                incomplete_files.push((bp, size, mt));
+            }
+        }
+    }
+    Ok(build_hf_incomplete_node(hub_path, incomplete_files, rules, guard, now, min_partial_age_hours))
+}
+
+fn build_ollama_partial_node(
+    hub_path: &Path,
+    blobs_dir: &Path,
+    orphan_partial: Vec<(PathBuf, u64, f64)>,
+    rules: &RulesConfig,
+    guard: &SafetyGuard,
+    now: f64,
+    min_partial_age_hours: u64,
+) -> Option<GovernanceNode> {
+    if orphan_partial.is_empty() {
+        return None;
+    }
+    let min_age_secs = (min_partial_age_hours as f64) * 3600.0;
+    let mut ready_partials: Vec<(PathBuf, u64, f64)> = Vec::new();
+    let mut cooling_partials: Vec<(PathBuf, u64, f64)> = Vec::new();
+    for item in orphan_partial {
+        let age = if item.2 > 0.0 {
+            (now - item.2).max(0.0)
+        } else {
+            0.0
+        };
+        if min_age_secs > 0.0 && age < min_age_secs {
+            cooling_partials.push(item);
+        } else {
+            ready_partials.push(item);
+        }
+    }
+    let ollama_hints = vec![
+        "ollama.exe".to_string(),
+        "ollama_llama_server.exe".to_string(),
+        "ollama".to_string(),
+    ];
+    if !ready_partials.is_empty() {
+        let cnt = ready_partials.len();
+        let sum: u64 = ready_partials.iter().map(|(_, s, _)| *s).sum();
+        let part_latest = ready_partials
+            .iter()
+            .map(|(_, _, mt)| *mt)
+            .fold(0.0f64, f64::max);
+        let mut warnings = vec![format!("发现 {cnt} 个过冷却未完成下载残片 ({})", format_bytes(sum))];
+        if !cooling_partials.is_empty() {
+            warnings.push(format!(
+                "另有 {} 个残片仍在 {}h 冷却期内（疑似下载中）已排除出第0档",
+                cooling_partials.len(),
+                min_partial_age_hours
+            ));
+        }
+        let mut node = GovernanceNode {
+            id: format!("r4:ollama:partial:{}", hub_path.display()),
+            ring: RingKind::ModelHub,
+            provider_id: "ollama".into(),
+            name: format!("Ollama 下载中断残片 ({cnt} 项)"),
+            path: blobs_dir.to_string_lossy().into_owned(),
+            logical_bytes: sum,
+            disk_bytes: sum,
+            reclaimable_bytes: sum,
+            cluster_waste_bytes: 0,
+            file_count: cnt as u64,
+            ntfs_compressed: false,
+            deep_latest_mtime: part_latest,
+            thermal: ThermalTier::from_age_hours(
+                (now - part_latest).max(0.0) / 3600.0,
+                rules.warm_hours,
+                rules.stale_days,
+            ),
+            initial_tier: RestoreCostTier::L0,
+            effective_tier: RestoreCostTier::L0,
+            recommended_action: GovernanceAction::FastPurge,
+            available_actions: vec![GovernanceAction::FastPurge, GovernanceAction::SameVolumeTrash],
+            clear_children_only: false,
+            retain_keep_n: None,
+            retain_hash_dirs_only: false,
+            min_age_hours: min_partial_age_hours,
+            keep_file_globs: Vec::new(),
+            member_paths: ready_partials
+                .into_iter()
+                .map(|(p, _, _)| p.to_string_lossy().into_owned())
+                .collect(),
+            lock_evidence: Vec::new(),
+            notes: "Ollama 拉取模型中断产生且已过冷却期、无运行句柄占用的 -partial 残片，删除后零副作用。".into(),
+            warnings,
+            children: Vec::new(),
+            metadata: HashMap::new(),
+        };
+        guard.evaluate_node_with_context(
+            &mut node,
+            &NodeGuardContext {
+                run_rm_handles: true,
+                probe_open_handles: true,
+                hint_process_names: &ollama_hints,
+                ..Default::default()
+            },
+        );
+        return Some(node);
+    }
+    if !cooling_partials.is_empty() {
+        let cnt = cooling_partials.len();
+        let sum: u64 = cooling_partials.iter().map(|(_, s, _)| *s).sum();
+        let part_latest = cooling_partials
+            .iter()
+            .map(|(_, _, mt)| *mt)
+            .fold(0.0f64, f64::max);
+        let mut node = GovernanceNode {
+            id: format!("r4:ollama:partial:{}", hub_path.display()),
+            ring: RingKind::ModelHub,
+            provider_id: "ollama".into(),
+            name: format!("Ollama 近期下载残片 ({cnt} 项 · 冷却中)"),
+            path: blobs_dir.to_string_lossy().into_owned(),
+            logical_bytes: sum,
+            disk_bytes: sum,
+            reclaimable_bytes: sum,
+            cluster_waste_bytes: 0,
+            file_count: cnt as u64,
+            ntfs_compressed: false,
+            deep_latest_mtime: part_latest,
+            thermal: ThermalTier::Hot,
+            initial_tier: RestoreCostTier::L2,
+            effective_tier: RestoreCostTier::L2,
+            recommended_action: GovernanceAction::SameVolumeTrash,
+            available_actions: vec![GovernanceAction::SameVolumeTrash, GovernanceAction::FastPurge],
+            clear_children_only: false,
+            retain_keep_n: None,
+            retain_hash_dirs_only: false,
+            min_age_hours: min_partial_age_hours,
+            keep_file_globs: Vec::new(),
+            member_paths: cooling_partials
+                .into_iter()
+                .map(|(p, _, _)| p.to_string_lossy().into_owned())
+                .collect(),
+            lock_evidence: Vec::new(),
+            notes: format!(
+                "这 {cnt} 个 -partial 残片修改时间未满 {min_partial_age_hours}h 冷却期（可能正在执行 ollama pull），已排除出第0档自动直清。"
+            ),
+            warnings: vec![format!(
+                "残片仍在 {min_partial_age_hours}h 冷却期内，疑似下载中，不列入自动直清 (L0)"
+            )],
+            children: Vec::new(),
+            metadata: HashMap::new(),
+        };
+        guard.evaluate_node_with_context(
+            &mut node,
+            &NodeGuardContext {
+                run_rm_handles: true,
+                probe_open_handles: true,
+                hint_process_names: &ollama_hints,
+                ..Default::default()
+            },
+        );
+        return Some(node);
+    }
+    None
+}
+
+fn build_hf_incomplete_node(
+    hub_path: &Path,
+    incomplete_files: Vec<(PathBuf, u64, f64)>,
+    rules: &RulesConfig,
+    guard: &SafetyGuard,
+    now: f64,
+    min_partial_age_hours: u64,
+) -> Option<GovernanceNode> {
+    if incomplete_files.is_empty() {
+        return None;
+    }
+    let min_age_secs = (min_partial_age_hours as f64) * 3600.0;
+    let mut ready_inc: Vec<(PathBuf, u64, f64)> = Vec::new();
+    let mut cooling_inc: Vec<(PathBuf, u64, f64)> = Vec::new();
+    for item in incomplete_files {
+        let age = if item.2 > 0.0 {
+            (now - item.2).max(0.0)
+        } else {
+            0.0
+        };
+        if min_age_secs > 0.0 && age < min_age_secs {
+            cooling_inc.push(item);
+        } else {
+            ready_inc.push(item);
+        }
+    }
+    let hf_hints = vec![
+        "huggingface-cli.exe".to_string(),
+        "hf.exe".to_string(),
+        "lm studio.exe".to_string(),
+    ];
+    if !ready_inc.is_empty() {
+        let sum: u64 = ready_inc.iter().map(|(_, s, _)| *s).sum();
+        let cnt = ready_inc.len();
+        let inc_latest = ready_inc
+            .iter()
+            .map(|(_, _, mt)| *mt)
+            .fold(0.0f64, f64::max);
+        let mut warnings = vec![format!("发现 {cnt} 个过冷却 .incomplete 中断残片 ({})", format_bytes(sum))];
+        if !cooling_inc.is_empty() {
+            warnings.push(format!(
+                "另有 {} 个 .incomplete 残片仍在 {}h 冷却期内（疑似下载中）已排除出第0档",
+                cooling_inc.len(),
+                min_partial_age_hours
+            ));
+        }
+        let mut node = GovernanceNode {
+            id: format!("r4:hf:incomplete:{}", hub_path.display()),
+            ring: RingKind::ModelHub,
+            provider_id: "huggingface".into(),
+            name: format!("HuggingFace 下载失败残片 (*.incomplete · {cnt} 项)"),
+            path: hub_path.to_string_lossy().into_owned(),
+            logical_bytes: sum,
+            disk_bytes: sum,
+            reclaimable_bytes: sum,
+            cluster_waste_bytes: 0,
+            file_count: cnt as u64,
+            ntfs_compressed: false,
+            deep_latest_mtime: inc_latest,
+            thermal: ThermalTier::from_age_hours(
+                (now - inc_latest).max(0.0) / 3600.0,
+                rules.warm_hours,
+                rules.stale_days,
+            ),
+            initial_tier: RestoreCostTier::L0,
+            effective_tier: RestoreCostTier::L0,
+            recommended_action: GovernanceAction::FastPurge,
+            available_actions: vec![GovernanceAction::FastPurge, GovernanceAction::SameVolumeTrash],
+            clear_children_only: false,
+            retain_keep_n: None,
+            retain_hash_dirs_only: false,
+            min_age_hours: min_partial_age_hours,
+            keep_file_globs: Vec::new(),
+            member_paths: ready_inc
+                .into_iter()
+                .map(|(p, _, _)| p.to_string_lossy().into_owned())
+                .collect(),
+            lock_evidence: Vec::new(),
+            notes: "HuggingFace Hub 中断下载遗留、已过冷却期且无句柄占用的 .incomplete 残片，可零成本安全直删。".into(),
+            warnings,
+            children: Vec::new(),
+            metadata: HashMap::new(),
+        };
+        guard.evaluate_node_with_context(
+            &mut node,
+            &NodeGuardContext {
+                run_rm_handles: true,
+                probe_open_handles: true,
+                hint_process_names: &hf_hints,
+                ..Default::default()
+            },
+        );
+        return Some(node);
+    }
+    if !cooling_inc.is_empty() {
+        let sum: u64 = cooling_inc.iter().map(|(_, s, _)| *s).sum();
+        let cnt = cooling_inc.len();
+        let inc_latest = cooling_inc
+            .iter()
+            .map(|(_, _, mt)| *mt)
+            .fold(0.0f64, f64::max);
+        let mut node = GovernanceNode {
+            id: format!("r4:hf:incomplete:{}", hub_path.display()),
+            ring: RingKind::ModelHub,
+            provider_id: "huggingface".into(),
+            name: format!("HuggingFace 近期下载残片 (*.incomplete · {cnt} 项 · 冷却中)"),
+            path: hub_path.to_string_lossy().into_owned(),
+            logical_bytes: sum,
+            disk_bytes: sum,
+            reclaimable_bytes: sum,
+            cluster_waste_bytes: 0,
+            file_count: cnt as u64,
+            ntfs_compressed: false,
+            deep_latest_mtime: inc_latest,
+            thermal: ThermalTier::Hot,
+            initial_tier: RestoreCostTier::L2,
+            effective_tier: RestoreCostTier::L2,
+            recommended_action: GovernanceAction::SameVolumeTrash,
+            available_actions: vec![GovernanceAction::SameVolumeTrash, GovernanceAction::FastPurge],
+            clear_children_only: false,
+            retain_keep_n: None,
+            retain_hash_dirs_only: false,
+            min_age_hours: min_partial_age_hours,
+            keep_file_globs: Vec::new(),
+            member_paths: cooling_inc
+                .into_iter()
+                .map(|(p, _, _)| p.to_string_lossy().into_owned())
+                .collect(),
+            lock_evidence: Vec::new(),
+            notes: format!(
+                "这 {cnt} 个 .incomplete 残片修改时间未满 {min_partial_age_hours}h 冷却期（可能正在拉取模型），已排除出第0档自动直清。"
+            ),
+            warnings: vec![format!(
+                ".incomplete 残片仍在 {min_partial_age_hours}h 冷却期内，疑似下载中，不列入自动直清 (L0)"
+            )],
+            children: Vec::new(),
+            metadata: HashMap::new(),
+        };
+        guard.evaluate_node_with_context(
+            &mut node,
+            &NodeGuardContext {
+                run_rm_handles: true,
+                probe_open_handles: true,
+                hint_process_names: &hf_hints,
+                ..Default::default()
+            },
+        );
+        return Some(node);
+    }
+    None
 }
 
 /// 扫描 Ollama 仓库：交叉比对 `manifests/**` JSON 引用 digest 与 `blobs/sha256-*`
@@ -91,6 +581,7 @@ fn scan_ollama_hub(
     rules: &RulesConfig,
     guard: &SafetyGuard,
     now: f64,
+    min_partial_age_hours: u64,
 ) -> Vec<GovernanceNode> {
     let mut out = Vec::new();
     let manifests_dir = hub.path.join("manifests");
@@ -113,7 +604,7 @@ fn scan_ollama_hub(
     }
 
     // 2. 扫描 blobs 目录区分正式模型 vs 孤儿/中断残片 blob
-    let mut orphan_partial: Vec<(PathBuf, u64)> = Vec::new();
+    let mut orphan_partial: Vec<(PathBuf, u64, f64)> = Vec::new();
     let mut orphan_complete: Vec<(PathBuf, u64)> = Vec::new();
     let mut active_bytes = 0u64;
     let mut total_files = 0u64;
@@ -135,7 +626,7 @@ fn scan_ollama_hub(
                 total_files += 1;
 
                 if fname.contains("-partial") || fname.ends_with(".tmp") {
-                    orphan_partial.push((p, sz));
+                    orphan_partial.push((p, sz, mt));
                 } else if manifest_count > 0 && !referenced_blobs.contains(&fname.to_ascii_lowercase()) {
                     orphan_complete.push((p, sz));
                 } else {
@@ -145,46 +636,16 @@ fn scan_ollama_hub(
         }
     }
 
-    // 2a. 中断下载残片 -> L0
-    if !orphan_partial.is_empty() {
-        let sum: u64 = orphan_partial.iter().map(|(_, s)| *s).sum();
-        let mut node = GovernanceNode {
-            id: format!("r4:ollama:partial:{}", hub.path.display()),
-            ring: RingKind::ModelHub,
-            provider_id: "ollama".into(),
-            name: format!("Ollama 下载中断残片 ({} 项)", orphan_partial.len()),
-            path: blobs_dir.to_string_lossy().into_owned(),
-            logical_bytes: sum,
-            disk_bytes: sum,
-            reclaimable_bytes: sum,
-            cluster_waste_bytes: 0,
-            file_count: orphan_partial.len() as u64,
-            ntfs_compressed: false,
-            deep_latest_mtime: latest_mt,
-            thermal: ThermalTier::Cold,
-            initial_tier: RestoreCostTier::L0,
-            effective_tier: RestoreCostTier::L0,
-            recommended_action: GovernanceAction::FastPurge,
-            available_actions: vec![
-                GovernanceAction::FastPurge,
-                GovernanceAction::SameVolumeTrash,
-            ],
-            clear_children_only: false,
-            retain_keep_n: None,
-            retain_hash_dirs_only: false,
-            min_age_hours: 2,
-            keep_file_globs: Vec::new(),
-            member_paths: orphan_partial
-                .into_iter()
-                .map(|(p, _)| p.to_string_lossy().into_owned())
-                .collect(),
-            lock_evidence: Vec::new(),
-            notes: "Ollama 拉取模型中断产生的 -partial 残片，删除后零副作用。".into(),
-            warnings: vec![format!("发现 {} 个未完成下载残片 ({})", total_files, format_bytes(sum))],
-            children: Vec::new(),
-            metadata: HashMap::new(),
-        };
-        guard.evaluate_node(&mut node, false, false);
+    // 2a. 中断下载残片 -> 严格冷却 + 无活跃句柄/运行下载进程时才归入 L0，否则降级为手动处理 (L2)
+    if let Some(node) = build_ollama_partial_node(
+        &hub.path,
+        &blobs_dir,
+        orphan_partial,
+        rules,
+        guard,
+        now,
+        min_partial_age_hours,
+    ) {
         out.push(node);
     }
 
@@ -235,7 +696,7 @@ fn scan_ollama_hub(
     }
 
     // 2c. 正式在册模型仓库总览 -> L3（支持跨盘透明 Junction 迁出 C 盘）
-    if active_bytes > 0 || manifest_count > 0 {
+    if total_files > 0 || manifest_count > 0 {
         let mut node = GovernanceNode {
             id: format!("r4:ollama:repo:{}", hub.path.display()),
             ring: RingKind::ModelHub,
@@ -299,13 +760,14 @@ fn scan_huggingface_hub(
     rules: &RulesConfig,
     guard: &SafetyGuard,
     now: f64,
+    min_partial_age_hours: u64,
 ) -> Vec<GovernanceNode> {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir(&hub.path) else {
         return out;
     };
 
-    let mut incomplete_files: Vec<(PathBuf, u64)> = Vec::new();
+    let mut incomplete_files: Vec<(PathBuf, u64, f64)> = Vec::new();
     let mut old_snapshot_dirs: Vec<(PathBuf, String, u64)> = Vec::new();
     let mut repo_count = 0usize;
 
@@ -332,7 +794,8 @@ fn scan_huggingface_hub(
                     let bname = be.file_name().to_string_lossy().to_ascii_lowercase();
                     if bp.is_file() && bname.ends_with(".incomplete") {
                         let sz = be.metadata().map(|m| m.len()).unwrap_or(0);
-                        incomplete_files.push((bp, sz));
+                        let mt = shallow_mtime(&bp);
+                        incomplete_files.push((bp, sz, mt));
                     }
                 }
             }
@@ -373,46 +836,14 @@ fn scan_huggingface_hub(
         }
     }
 
-    if !incomplete_files.is_empty() {
-        let sum: u64 = incomplete_files.iter().map(|(_, s)| *s).sum();
-        let cnt = incomplete_files.len();
-        let mut node = GovernanceNode {
-            id: format!("r4:hf:incomplete:{}", hub.path.display()),
-            ring: RingKind::ModelHub,
-            provider_id: "huggingface".into(),
-            name: format!("HuggingFace 下载失败残片 (*.incomplete · {cnt} 项)"),
-            path: hub.path.to_string_lossy().into_owned(),
-            logical_bytes: sum,
-            disk_bytes: sum,
-            reclaimable_bytes: sum,
-            cluster_waste_bytes: 0,
-            file_count: cnt as u64,
-            ntfs_compressed: false,
-            deep_latest_mtime: now,
-            thermal: ThermalTier::Cold,
-            initial_tier: RestoreCostTier::L0,
-            effective_tier: RestoreCostTier::L0,
-            recommended_action: GovernanceAction::FastPurge,
-            available_actions: vec![
-                GovernanceAction::FastPurge,
-                GovernanceAction::SameVolumeTrash,
-            ],
-            clear_children_only: false,
-            retain_keep_n: None,
-            retain_hash_dirs_only: false,
-            min_age_hours: 1,
-            keep_file_globs: Vec::new(),
-            member_paths: incomplete_files
-                .into_iter()
-                .map(|(p, _)| p.to_string_lossy().into_owned())
-                .collect(),
-            lock_evidence: Vec::new(),
-            notes: "HuggingFace Hub 中断下载遗留的 .incomplete 残片，可零成本安全直删。".into(),
-            warnings: vec![format!("发现 {cnt} 个 .incomplete 中断残片 ({})", format_bytes(sum))],
-            children: Vec::new(),
-            metadata: HashMap::new(),
-        };
-        guard.evaluate_node(&mut node, false, false);
+    if let Some(node) = build_hf_incomplete_node(
+        &hub.path,
+        incomplete_files,
+        rules,
+        guard,
+        now,
+        min_partial_age_hours,
+    ) {
         out.push(node);
     }
 
@@ -551,25 +982,6 @@ fn scan_generic_model_hub(
     Some(node)
 }
 
-fn collect_large_weight_files(root: &Path, min_bytes: u64, out: &mut Vec<(u64, PathBuf)>) {
-    walk_tree_visit(root, |entry| {
-        if entry.size < min_bytes {
-            return;
-        }
-        let low = entry.name.to_ascii_lowercase();
-        let is_weight = low.ends_with(".gguf")
-            || low.ends_with(".safetensors")
-            || low.ends_with(".bin")
-            || low.ends_with(".onnx")
-            || low.ends_with(".pt")
-            || low.ends_with(".pth")
-            || low.starts_with("sha256-");
-        if is_weight && !low.ends_with(".incomplete") && !low.contains("-partial") {
-            out.push((entry.size, entry.path));
-        }
-    });
-}
-
 /// 跨工具大权重三段 BLAKE3 指纹查重：
 /// 1. 先按精确字节大小分桶（无体积冲突的文件零磁盘读取）；
 /// 2. 对同体积候选并行计算头/中/尾各 4 MiB 三段 BLAKE3 指纹；
@@ -578,6 +990,14 @@ pub fn detect_duplicate_weights(
     candidates: Vec<(u64, PathBuf)>,
     _min_bytes: u64,
     guard: &SafetyGuard,
+) -> Vec<GovernanceNode> {
+    detect_duplicate_weights_with_preferences(candidates, guard, &HashSet::new())
+}
+
+fn detect_duplicate_weights_with_preferences(
+    candidates: Vec<(u64, PathBuf)>,
+    guard: &SafetyGuard,
+    removable: &HashSet<String>,
 ) -> Vec<GovernanceNode> {
     let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
     let mut seen_paths = HashSet::new();
@@ -621,7 +1041,10 @@ pub fn detect_duplicate_weights(
         if paths.len() < 2 {
             continue;
         }
-        paths.sort();
+        paths.sort_by_cached_key(|p| {
+            let will_remove = p.ancestors().any(|a| removable.contains(&normalize_path_key(a)));
+            (will_remove, p.clone())
+        });
         let primary = paths[0].clone();
         let mut same_vol_dups = Vec::new();
         let mut cross_vol_dups = Vec::new();

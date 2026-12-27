@@ -1,3 +1,6 @@
+use crate::domains::agent_sprawl::sandbox_caches::{
+    is_sandbox_cache_node, sandbox_cache_stats, META_SANDBOX_NAME, META_SANDBOX_ROOT,
+};
 use crate::foundation::platform_fs::format_bytes;
 use crate::foundation::types::{
     GovernanceAction, GovernanceNode, LockKind, RestoreCostTier, RingKind, ThermalTier,
@@ -71,6 +74,34 @@ impl ActionPlaybook {
 
 /// 根据治理节点上下文与当前选定策略生成具体可落地的建议实施步骤
 pub fn build_action_playbook(node: &GovernanceNode, action: GovernanceAction) -> ActionPlaybook {
+    let mut guide = build_context_playbook(node, action);
+    if node.has_hard_blocker() {
+        guide.estimated_effect = "当前操作已阻断。请核对原因后重新评估。".into();
+    } else {
+        let occupied = format_bytes(node.disk_bytes);
+        match action {
+            GovernanceAction::SameVolumeTrash => {
+                guide.estimated_effect = format!(
+                    "当前占用 {occupied}。同盘暂存期间净释放为 0，销毁时再核算实际释放。"
+                );
+            }
+            GovernanceAction::CursorKvPruneRebuild => {
+                guide.estimated_effect = format!(
+                    "原库占用 {occupied}。保留备份时新旧库并存，净释放可能为负。"
+                );
+            }
+            GovernanceAction::SafeQuarantine | GovernanceAction::RelocateJunction => {
+                guide.estimated_effect = format!(
+                    "当前占用 {occupied}。目标盘需要容纳副本，全机净释放须扣除新增占用。"
+                );
+            }
+            _ => {}
+        }
+    }
+    guide
+}
+
+fn build_context_playbook(node: &GovernanceNode, action: GovernanceAction) -> ActionPlaybook {
     // 1. 优先处理存在硬性风控阻断的节点：先给出针对性解锁步骤
     if node.has_hard_blocker() {
         return build_locked_playbook(node);
@@ -147,7 +178,7 @@ fn build_docker_playbook(node: &GovernanceNode) -> ActionPlaybook {
         "Images" => {
             steps.push(ActionStep {
                 step_number: 1,
-                title: "先核对悬空镜像与未用镜像清单（只读，无风险）".into(),
+                title: "先核对悬空镜像与未用镜像清单（只读）".into(),
                 description: "在终端检查即将被回收的 `<none>` 悬空层以及各镜像占用明细，确认没有需要离线保留的基础镜像。".into(),
                 commands: vec![
                     "docker images -f \"dangling=true\"".into(),
@@ -182,8 +213,8 @@ fn build_docker_playbook(node: &GovernanceNode) -> ActionPlaybook {
                 caution: None,
             });
             (
-                "Docker 镜像层安全清理实施步骤".into(),
-                "L2 中高重建成本：清理悬空镜像零副作用；全量清理未用镜像安全但下次启动需重新拉取。".into(),
+                "Docker 镜像层清理步骤".into(),
+                "L2 镜像可能需要重新拉取或构建。先保留尚未推送、无法重建的本地镜像。".into(),
             )
         }
         "Build Cache" => {
@@ -220,7 +251,7 @@ fn build_docker_playbook(node: &GovernanceNode) -> ActionPlaybook {
             });
             (
                 "Docker BuildKit 构建缓存清理实施步骤".into(),
-                "L2 构建缓存：清理本身完全安全，不会影响正在运行的容器或数据卷，但会降低下次冷构建命中率。".into(),
+                "L2 构建缓存。清理可能使后续构建变慢或需要重新下载依赖，先等当前构建结束。".into(),
             )
         }
         "Containers" => {
@@ -393,7 +424,7 @@ fn build_vhdx_playbook(node: &GovernanceNode) -> ActionPlaybook {
     steps.push(ActionStep {
         step_number: 3,
         title: "方式 A（推荐）：在 DiskWarden 内一键按需 UAC 紧缩".into(),
-        description: "直接点击下方「进入风控预检执行」（或在列表中勾选本行保持策略为「VHDX 按需 UAC 紧缩」），确认弹窗后仅弹出一次 Windows UAC 提权自动完成 `wsl --shutdown` -> `Optimize-VHD`（失败自动回退 `diskpart`）并记录前后差值。".into(),
+        description: "确认可以中断 WSL 和 Docker 后执行 VHDX 紧缩。可能需要 UAC 提权。完成后核对紧缩结果和前后差值。".into(),
         commands: Vec::new(),
         caution: None,
     });
@@ -422,7 +453,7 @@ fn build_vhdx_playbook(node: &GovernanceNode) -> ActionPlaybook {
         description: if sparse_enabled {
             "当前 `%USERPROFILE%\\.wslconfig` 已启用 `sparseVhd=true`，未来 WSL2 内部删文件后将更积极地自动归还空间。".into()
         } else {
-            "检测到 `%USERPROFILE%\\.wslconfig` 尚未开启 `sparseVhd=true`。可点击下方「一键开启 WSL sparseVhd=true」按钮自动安全写入（下次 `wsl --shutdown` 重启后生效）。".into()
+            "检测到 `%USERPROFILE%\\.wslconfig` 尚未开启 `sparseVhd=true`。先核对 WSL 版本和备份，再按需开启并重启 WSL。".into()
         },
         commands: Vec::new(),
         caution: None,
@@ -456,15 +487,15 @@ fn build_model_hub_playbook(node: &GovernanceNode, action: GovernanceAction) -> 
                 },
                 ActionStep {
                     step_number: 2,
-                    title: "方式 A：建议先同盘暂存作为备份（48h 可撤销）".into(),
-                    description: "在五环表格中将本行策略切换为「同盘暂存备份 (48h 可撤销)」，勾选并预检执行，DiskWarden 会仅移走额外冗余副本作为安全备份、完整保留主副本；确认各工具运行正常后再彻底清理。".into(),
+                    title: "先同盘暂存冗余副本作为备份".into(),
+                    description: "核对各工具依赖的路径，确认主副本不在待处理清单中。切换为「同盘暂存备份」后执行预检，再验证各工具能否正常加载模型。".into(),
                     commands: Vec::new(),
                     caution: Some("如某些推理工具（LM Studio / Ollama）指向的是冗余副本路径，请先改指向主副本或通过环境变量统一目录。".into()),
                 },
                 ActionStep {
                     step_number: 3,
                     title: "方式 B（长效治本）：将多个工具模型库统一至同一大空间数据盘".into(),
-                    description: "通过设置 `OLLAMA_MODELS`、`HF_HOME` 等环境变量把权重集中放到同一分区，之后同盘相同权重即可用「同盘硬链接去重」实现零冗余共享。".into(),
+                    description: "确认模型兼容后，可用 `OLLAMA_MODELS`、`HF_HOME` 等配置集中存储。仅对无需独立写入的同盘副本考虑硬链接。".into(),
                     commands: vec![
                         "setx OLLAMA_MODELS \"H:\\Models\\ollama\"".into(),
                         "setx HF_HOME \"H:\\Models\\huggingface\"".into(),
@@ -477,7 +508,7 @@ fn build_model_hub_playbook(node: &GovernanceNode, action: GovernanceAction) -> 
             }
             return ActionPlaybook {
                 headline: "跨盘重复大模型权重治理步骤".into(),
-                risk_summary: "手动处理（建议先暂存备份）：内容经 BLAKE3 三段指纹确认一致，核对各本地推理工具配置路径后，建议先同盘暂存冗余副本作为备份。".into(),
+                risk_summary: "手动处理。分段指纹仅用于筛选候选，先核对完整内容、主副本和依赖路径，再暂存冗余副本作为备份。".into(),
                 estimated_effect: estimated_effect_text(node),
                 steps,
                 suggest_vhdx_followup: false,
@@ -499,14 +530,14 @@ fn build_model_hub_playbook(node: &GovernanceNode, action: GovernanceAction) -> 
                 ActionStep {
                     step_number: 2,
                     title: "推荐执行「同盘硬链接去重」，或先「同盘暂存备份」".into(),
-                    description: "直接点击下方「进入预检」执行「同盘硬链接去重」可在零数据丢失的前提下让多处路径共享同一份物理数据；若你更希望移出多余副本，可先切换策略为「同盘暂存备份 (48h 可撤销)」作为备份。".into(),
+                    description: "硬链接使不同路径指向同一文件。若有程序会原地修改权重，请保留独立副本。仅打算移出冗余副本时，可先同盘暂存备份。".into(),
                     commands: Vec::new(),
                     caution: Some("执行前请先停止正在加载该权重的本地推理服务，避免文件句柄占用。".into()),
                 },
             ];
             return ActionPlaybook {
                 headline: "同盘重复大模型权重治理步骤".into(),
-                risk_summary: "手动处理：默认推荐无损同盘硬链接去重，也可先同盘暂存冗余副本作为备份。".into(),
+                risk_summary: "手动处理。硬链接可能使多处文件同时受一次写入影响。也可选择同盘暂存冗余副本作为备份。".into(),
                 estimated_effect: estimated_effect_text(node),
                 steps,
                 suggest_vhdx_followup: false,
@@ -530,15 +561,15 @@ fn build_model_hub_playbook(node: &GovernanceNode, action: GovernanceAction) -> 
             },
             ActionStep {
                 step_number: 2,
-                title: "建议先执行「同盘暂存备份 (48h 可撤销)」作为备份".into(),
-                description: "点击下方「进入预检」先将这些孤儿 blob 同盘暂存至 `.diskwarden-trash` 作为安全备份（毫秒级不占额外跨盘空间）。随后试跑常用 Ollama 模型确认一切正常，48 小时内随时可 1 秒原路还原，确认无误后再永久销毁。".into(),
+                title: "确认引用关系后暂存备份".into(),
+                description: "把选中的 blob 移入同盘 `.diskwarden-trash`。在到期前试跑常用模型，如有缺失，先停止写入再尝试还原。".into(),
                 commands: Vec::new(),
                 caution: Some("若确认完全无需保留备份，也可在策略下拉中切换为「极速直删」。".into()),
             },
         ];
         return ActionPlaybook {
             headline: "Ollama 悬空孤儿权重 Blob 手动处理步骤".into(),
-            risk_summary: "手动处理（建议暂存作为备份）：自动守护绝不动刀，建议先同盘暂存作为备份，验证常用模型正常后再彻底清理。".into(),
+            risk_summary: "手动处理。建议先暂存备份，验证模型可用后再决定是否永久销毁。".into(),
             estimated_effect: estimated_effect_text(node),
             steps,
             suggest_vhdx_followup: false,
@@ -561,15 +592,15 @@ fn build_model_hub_playbook(node: &GovernanceNode, action: GovernanceAction) -> 
             },
             ActionStep {
                 step_number: 2,
-                title: "建议先执行「同盘暂存备份 (48h 可撤销)」作为备份".into(),
-                description: "点击下方「进入预检」先将旧版快照同盘暂存至 `.diskwarden-trash` 作为备份，避免误删后重新下载大体积权重；48 小时内可在「暂存备份站」1 秒原路还原，确认无依赖后再永久清理。".into(),
+                title: "先暂存旧版快照作为备份".into(),
+                description: "将旧快照移入同盘 `.diskwarden-trash`，在到期前检查依赖旧版的推理任务，确认无遗漏再决定是否永久销毁。".into(),
                 commands: Vec::new(),
                 caution: None,
             },
         ];
         return ActionPlaybook {
             headline: "HuggingFace 历史旧版 Snapshot 手动处理步骤".into(),
-            risk_summary: "手动处理（建议暂存作为备份）：自动守护绝不动刀，建议先同盘暂存作为备份，验证推理脚本正常后再永久销毁。".into(),
+            risk_summary: "手动处理。建议先暂存备份，验证依赖脚本后再处理旧版快照。".into(),
             estimated_effect: estimated_effect_text(node),
             steps,
             suggest_vhdx_followup: false,
@@ -584,14 +615,14 @@ fn build_model_hub_playbook(node: &GovernanceNode, action: GovernanceAction) -> 
             steps.push(ActionStep {
                 step_number: 1,
                 title: "使用 Ollama CLI 盘点并按需移除不再使用的模型".into(),
-                description: "避免直接手动删除 `blobs/` 下文件，始终通过 `ollama rm` 移除不需要的模型，保证 manifest 与 blob 一致。".into(),
+                description: "用 `ollama rm` 移除不再需要的模型，避免直接删除 `blobs/` 中仍可能被引用的文件。".into(),
                 commands: vec!["ollama list".into(), "ollama rm <model_name:tag>".into()],
                 caution: None,
             });
             steps.push(ActionStep {
                 step_number: 2,
                 title: "保留模型但释放系统盘：跨盘迁移 + NTFS Junction".into(),
-                description: "先退出 Ollama 托盘程序；在五环治理页顶部「跨盘迁往/隔离」填入空闲盘路径（如 `H:\\DiskWarden-Storage`），勾选本行执行「跨盘迁移 + Junction」，原路径零配置透明继续工作。".into(),
+                description: "退出 Ollama 并确认目标盘有足够空间。选择「跨盘迁移 + Junction」前核对源目录和目标路径，完成后验证各模型能否加载。".into(),
                 commands: Vec::new(),
                 caution: Some("跨盘迁移前请确保目标盘剩余空间大于当前模型库体积，且已暂停正在推理的模型。".into()),
             });
@@ -619,7 +650,7 @@ fn build_model_hub_playbook(node: &GovernanceNode, action: GovernanceAction) -> 
 
     ActionPlaybook {
         headline: format!("{} 空间治理实施步骤", node.name),
-        risk_summary: "L3 正式大模型权重资产：绝不自动删除，优先采用跨盘透明 Junction 迁移或原生 CLI 精准移除。".into(),
+        risk_summary: "L3 正式模型权重。优先保留或核对后用原生 CLI 移除。若跨盘迁移，请先确认应用支持目录联接。".into(),
         estimated_effect: estimated_effect_text(node),
         steps,
         suggest_vhdx_followup: false,
@@ -643,7 +674,7 @@ fn build_pattern_caches_playbook(node: &GovernanceNode, action: GovernanceAction
         } else if pid.contains("pnpm") {
             (
                 Some("pnpm store prune"),
-                "`pnpm store prune` 仅安全移除未被任何项目硬链接引用的孤儿包，推荐优先于直接删整目录！",
+                "先核对当前依赖和离线安装需求。可使用 `pnpm store prune` 清理不再使用的包。",
             )
         } else if pid.contains("npm") {
             (
@@ -673,7 +704,7 @@ fn build_pattern_caches_playbook(node: &GovernanceNode, action: GovernanceAction
         } else {
             (
                 None,
-                "属于可重建包缓存，清理安全但下次依赖安装需重新下载。",
+                "包缓存通常可以重建，清理后安装依赖可能需要重新下载。",
             )
         };
 
@@ -705,6 +736,67 @@ fn build_pattern_caches_playbook(node: &GovernanceNode, action: GovernanceAction
         };
     }
 
+    if is_sandbox_cache_node(node) {
+        let sb_name = node
+            .metadata
+            .get(META_SANDBOX_NAME)
+            .map(String::as_str)
+            .unwrap_or("Agent 沙盒");
+        let sb_root = node
+            .metadata
+            .get(META_SANDBOX_ROOT)
+            .map(String::as_str)
+            .unwrap_or(&node.path);
+        let low_path = node.path.to_ascii_lowercase();
+        let mut native_cmds = Vec::new();
+        if low_path.ends_with("\\target") || low_path.ends_with("/target") {
+            if let Some(parent) = std::path::Path::new(&node.path).parent() {
+                let cargo_toml = parent.join("Cargo.toml");
+                if cargo_toml.is_file() {
+                    native_cmds.push(format!(
+                        "cargo clean --manifest-path \"{}\"",
+                        cargo_toml.display()
+                    ));
+                }
+            }
+        }
+        let steps = vec![
+            ActionStep {
+                step_number: 1,
+                title: format!("仅清理沙盒「{sb_name}」内部构建缓存（完整保留沙盒本身）"),
+                description: format!(
+                    "目标缓存路径为 `{}`，位于沙盒 `{}` 内。先检查缓存目录是否混入源码、交付物或尚未归档的实验结果。",
+                    node.path, sb_root
+                ),
+                commands: Vec::new(),
+                caution: None,
+            },
+            ActionStep {
+                step_number: 2,
+                title: format!("通过五维风控预检执行「{}」", action.label()),
+                description: if action == GovernanceAction::RetainLatestN {
+                    "查看最新构建哈希的保留规则与旧副本清单，再执行裁剪。需要留存时可改用同盘暂存备份。".into()
+                } else {
+                    "先核对缓存路径与重建条件，再执行预检。如希望保留副本，可选择「同盘暂存备份」。".into()
+                },
+                commands: native_cmds,
+                caution: Some("先停止使用该缓存的构建任务。遇到句柄锁，请核对占用进程后再试。".into()),
+            },
+        ];
+        return ActionPlaybook {
+            headline: format!("{} 沙盒构建缓存清理步骤", node.name),
+            risk_summary: if node.effective_tier == RestoreCostTier::L0 {
+                "L0 构建缓存候选。守护默认只监测，授权后仅对通过检查的候选执行清理。".into()
+            } else {
+                "手动处理 L2 沙盒构建缓存。核对范围后操作，后续可能需要重新构建。".into()
+            },
+            estimated_effect: estimated_effect_text(node),
+            steps,
+            suggest_vhdx_followup: false,
+            suggest_enable_sparse_vhd: false,
+        };
+    }
+
     if node.id.starts_with("r3:ws:") {
         let low_path = node.path.to_ascii_lowercase();
         let mut native_cmds = Vec::new();
@@ -727,14 +819,14 @@ fn build_pattern_caches_playbook(node: &GovernanceNode, action: GovernanceAction
             ActionStep {
                 step_number: 2,
                 title: "选择回收方式（直接清理或先暂存作为备份）".into(),
-                description: "若确认可随时重新构建，点击下方「进入预检」直删即可；若担心近期需要回滚，建议先在策略下拉中切换为「同盘暂存备份 (48h 可撤销)」作为备份。".into(),
+                description: "若确认可以重新构建，可在预检后删除。需要验证依赖时，请先选择「同盘暂存备份」。".into(),
                 commands: native_cmds,
                 caution: Some("删除 `target/` / `node_modules/` / `.venv/` 不会影响源码，但下次开发需重新执行构建或依赖安装。".into()),
             },
         ];
         return ActionPlaybook {
             headline: format!("{} 闲置构建产物清理步骤", node.name),
-            risk_summary: "L2 重编译成本资产：删除绝对安全，但恢复时需要重新编译或安装依赖。".into(),
+            risk_summary: "L2 资产。恢复时可能需要重新编译或重新安装依赖。".into(),
             estimated_effect: estimated_effect_text(node),
             steps,
             suggest_vhdx_followup: false,
@@ -757,7 +849,7 @@ fn build_agent_sprawl_playbook(node: &GovernanceNode, action: GovernanceAction) 
                     "当前仅保留最新 1 套浏览器内核，按需决定是否迁移出 C 盘".into()
                 },
                 description: if has_old {
-                    "DiskWarden 已自动识别旧版本号目录并排除最新内核。点击下方「进入风控预检执行」即可安全移除旧版，不中断现有自动化测试。".into()
+                    "核对旧版本号和项目锁定的浏览器版本，先停止相关测试，再处理不再使用的旧版本。".into()
                 } else {
                     "未检测到冗余旧版本。若 C 盘吃紧，可在顶部填写数据盘目录并将策略切换为「跨盘迁移 + Junction」迁出 `ms-playwright`。".into()
                 },
@@ -786,31 +878,48 @@ fn build_agent_sprawl_playbook(node: &GovernanceNode, action: GovernanceAction) 
     }
 
     if node.provider_id == "git_worktree" {
-        let steps = vec![
-            ActionStep {
+        let (cache_cnt, _, cache_rec, _) = sandbox_cache_stats(node);
+        let mut steps = Vec::new();
+        if cache_cnt > 0 && cache_rec > 0 {
+            steps.push(ActionStep {
                 step_number: 1,
-                title: "检查 Worktree Git 状态与未合并提交（只读）".into(),
-                description: "确认该工作树内是否还存在尚未提交或推送的代码改动。".into(),
-                commands: vec![
-                    format!("git -C \"{}\" status", node.path),
-                    format!("git -C \"{}\" log --branches --not --remotes --oneline -n 10", node.path),
-                ],
+                title: format!(
+                    "方案 A（保留 Worktree、仅清内部构建缓存）预计回收 {}",
+                    format_bytes(cache_rec)
+                ),
+                description: format!(
+                    "检测到该 Worktree 内有 {cache_cnt} 处构建缓存。选择「仅选内部构建缓存」后，核对路径和其中需保留的文件。"
+                ),
+                commands: Vec::new(),
                 caution: None,
-            },
-            ActionStep {
-                step_number: 2,
-                title: "建议先「同盘暂存备份 (48h 可撤销)」作为备份，或用原生 git worktree remove".into(),
-                description: "若希望留一份安全退路，推荐直接在 DiskWarden 中使用「同盘暂存备份 (48h 可撤销)」将其同盘移入 `.diskwarden-trash` 作为备份（48 小时内可 1 秒原路还原）；若确认分支已完全合并且无需备份，可使用原生 `git worktree remove` 移除。".into(),
-                commands: vec![
-                    format!("git worktree remove \"{}\"", node.path),
-                    "git worktree prune".into(),
-                ],
-                caution: Some("如存在未提交修改，务必先 `git stash` 或 `git commit` 备份后再移除。".into()),
-            },
-        ];
+            });
+        }
+        steps.push(ActionStep {
+            step_number: steps.len() + 1,
+            title: "方案 B（整 Worktree 清理）：先检查 Git 状态与未合并提交（只读）".into(),
+            description: "确认该工作树内是否还存在尚未提交或推送的代码改动。".into(),
+            commands: vec![
+                format!("git -C \"{}\" status", node.path),
+                format!(
+                    "git -C \"{}\" log --branches --not --remotes --oneline -n 10",
+                    node.path
+                ),
+            ],
+            caution: None,
+        });
+        steps.push(ActionStep {
+            step_number: steps.len() + 1,
+            title: "先暂存工作树作为备份，或用原生 git worktree remove".into(),
+            description: "核对未提交和未跟踪的文件，再决定是否使用「同盘暂存备份」。暂存会改变工作树的位置。若分支已合并且无需保留，可用 `git worktree remove`。".into(),
+            commands: vec![
+                format!("git worktree remove \"{}\"", node.path),
+                "git worktree prune".into(),
+            ],
+            caution: Some("如存在未提交修改，务必先 `git stash` 或 `git commit` 备份后再移除。".into()),
+        });
         return ActionPlaybook {
-            headline: format!("{} 手动清理与暂存备份步骤", node.name),
-            risk_summary: "手动处理（建议暂存作为备份）：Git Worktree 派生工作区绝不自动清理，请确认无未提交/未推送改动后再暂存备份或移除。".into(),
+            headline: format!("{} 手动清理与构建缓存瘦身步骤", node.name),
+            risk_summary: "手动处理。可保留工作树仅处理构建缓存，也可对整棵工作树暂存备份或移除。".into(),
             estimated_effect: estimated_effect_text(node),
             steps,
             suggest_vhdx_followup: false,
@@ -818,29 +927,46 @@ fn build_agent_sprawl_playbook(node: &GovernanceNode, action: GovernanceAction) 
         };
     }
 
-    if node.effective_tier == RestoreCostTier::L2 || matches!(node.thermal, ThermalTier::Warm | ThermalTier::Cold) {
-        let steps = vec![
-            ActionStep {
+    let (cache_cnt, _, cache_rec, _) = sandbox_cache_stats(node);
+    if cache_cnt > 0
+        || node.effective_tier == RestoreCostTier::L2
+        || matches!(node.thermal, ThermalTier::Warm | ThermalTier::Cold)
+    {
+        let mut steps = Vec::new();
+        if cache_cnt > 0 && cache_rec > 0 {
+            steps.push(ActionStep {
                 step_number: 1,
-                title: "人工确认实验沙盒已结束且无交付物遗漏".into(),
-                description: format!(
-                    "该目录已归入手动处理（{}）。若其中包含需要永久保留的报告或成品文件，可先在目录内放入 `.diskwardenkeep` 或通过 `diskwarden lease register` 声明保留规则。",
-                    node.notes
+                title: format!(
+                    "方案 A（保留沙盒、仅清内部构建缓存）预计回收 {}",
+                    format_bytes(cache_rec)
                 ),
-                commands: vec![format!("dir \"{}\"", node.path)],
-                caution: None,
-            },
-            ActionStep {
-                step_number: 2,
-                title: "建议先采用「同盘暂存备份 (48h 可撤销)」作为备份".into(),
-                description: "点击下方「进入预检」将其同盘瞬移到 `.diskwarden-trash` 作为安全备份（耗时毫秒级且不占额外外盘空间）；48 小时内若发现仍需回看或引用，可在「暂存备份站」1 秒原路还原，确认无碍后再彻底销毁。".into(),
+                description: format!(
+                    "该沙盒内部已检出 {cache_cnt} 处构建/临时缓存。若希望继续保留沙盒中的源码、脚本与实验交付物，请展开本行点击「仅选内部构建缓存」，或在顶部切换到「临时与构建缓存」环单独清理这些缓存。"
+                ),
                 commands: Vec::new(),
-                caution: Some("如确认完全无需备份，可在策略下拉中切换为「极速直删」。".into()),
-            },
-        ];
+                caution: None,
+            });
+        }
+        steps.push(ActionStep {
+            step_number: steps.len() + 1,
+            title: "方案 B（整沙盒处理）：人工确认实验沙盒已结束且无交付物遗漏".into(),
+            description: format!(
+                "整沙盒诊断：{}。若其中包含需要永久保留的报告或成品文件，可先在目录内放入 `.diskwardenkeep` 或通过 `diskwarden lease register` 声明保留规则。",
+                node.notes
+            ),
+            commands: vec![format!("dir \"{}\"", node.path)],
+            caution: None,
+        });
+        steps.push(ActionStep {
+            step_number: steps.len() + 1,
+            title: "整沙盒建议先同盘暂存备份".into(),
+            description: "核对租约、交付物和保留规则。确认无需使用原路径后，选择「同盘暂存备份」，并在到期前核对暂存结果。".into(),
+            commands: Vec::new(),
+            caution: Some("如确认完全无需备份，可在策略下拉中切换为「极速直删」；若只想瘦身保留沙盒请使用上方方案 A。".into()),
+        });
         return ActionPlaybook {
-            headline: format!("{} 沙盒人工审核与暂存备份步骤", node.name),
-            risk_summary: "手动处理（建议暂存作为备份）：自动守护绝不动刀，建议人工确认交付物后先同盘暂存作为备份。".into(),
+            headline: format!("{} 沙盒双模式治理步骤（内部缓存 / 整沙盒）", node.name),
+            risk_summary: "双模式手动治理：既可保留沙盒仅清理内部构建缓存，也可在确认无遗漏后对整个沙盒执行暂存备份或清理。".into(),
             estimated_effect: estimated_effect_text(node),
             steps,
             suggest_vhdx_followup: false,
@@ -859,22 +985,122 @@ fn build_agent_state_playbook(node: &GovernanceNode, action: GovernanceAction) -
         || action == GovernanceAction::SqliteVacuum
         || node.available_actions.contains(&GovernanceAction::SqliteVacuum);
 
+    if action == GovernanceAction::NtfsLzxCompress {
+        let is_grok = node.id == "r1:cursor:grok_migrated_sessions";
+        let steps = vec![
+            ActionStep {
+                step_number: 1,
+                title: "完全退出对应 AI 客户端解除文件句柄锁".into(),
+                description: if is_grok {
+                    "先退出 Cursor 和后台 `grok-agents` 进程，避免占用 `session.sqlite`。请检查跳过和失败的文件。".into()
+                } else {
+                    "请先退出正在读写目标目录的 AI 客户端，确保历史会话与数据库文件无活跃写入句柄。".into()
+                },
+                commands: Vec::new(),
+                caution: None,
+            },
+            ActionStep {
+                step_number: 2,
+                title: "先演练，再按需执行 NTFS LZX 冷压缩".into(),
+                description: "对符合冷却条件的文件尝试 WOF LZX 压缩，跳过 WAL 和 SHM。若需处理活跃文件，请先核对命令选项和当前写入状态。".into(),
+                commands: vec![
+                    format!("diskwarden lzx-compress --path \"{}\" --dry-run", node.path),
+                    format!("diskwarden lzx-compress --path \"{}\"", node.path),
+                ],
+                caution: Some("重新写入可能使文件占用回升。完成后请核对客户端读取情况。".into()),
+            },
+            ActionStep {
+                step_number: 3,
+                title: "按需解压".into(),
+                description: "先确认有足够的解压空间，再用 `--undo` 尝试解压。解压无法找回已删除或修改的内容。".into(),
+                commands: vec![format!("diskwarden lzx-compress --path \"{}\" --undo", node.path)],
+                caution: None,
+            },
+        ];
+        return ActionPlaybook {
+            headline: format!("{} NTFS LZX 高压冷压缩实施步骤", node.name),
+            risk_summary: "压缩效果因文件内容和系统支持而异。先备份重要会话、关闭写入程序，再核对实际净释放。".into(),
+            estimated_effect: estimated_effect_text(node),
+            steps,
+            suggest_vhdx_followup: false,
+            suggest_enable_sparse_vhd: false,
+        };
+    }
+
+    if action == GovernanceAction::CursorKvPruneRebuild
+        || node.id == "r1:cursor:state_vscdb_kv_prune"
+    {
+        let steps = vec![
+            ActionStep {
+                step_number: 1,
+                title: "完全退出 Cursor 与后台 grok-agents 守护进程".into(),
+                description: "请先核对所需历史并退出 Cursor 和后台写入进程。重建需要读取并替换 state.vscdb。若仍有占用或未合并的日志，请暂停操作。".into(),
+                commands: Vec::new(),
+                caution: None,
+            },
+            ActionStep {
+                step_number: 2,
+                title: "演练并选择原库备份位置".into(),
+                description: "原盘需要空间容纳新库。默认将原库同盘暂存，请核对到期时间。指定 `--backup-dir` 的外部备份不会自动过期。确认演练结果后，去掉 `--dry-run` 才会执行重建。".into(),
+                commands: vec![
+                    format!("diskwarden cursor-prune-db --db \"{}\" --dry-run --json", node.path),
+                ],
+                caution: Some(
+                    "重建移除部分 cursorDiskKV 历史键。传统 IDE 可能无法加载旧聊天，Agent Window 也可能缺少对应内容。需要这些记录时请保留原库。".into(),
+                ),
+            },
+            ActionStep {
+                step_number: 3,
+                title: "保存恢复编号并核对备份".into(),
+                description: "妥善保存原库、备份元数据和恢复编号。退出客户端后可用 `diskwarden trash restore <id>` 尝试恢复。如有后续写入，请保留新旧两份库，可用 `--to <新文件>` 另存已核验的原库备份。".into(),
+                commands: Vec::new(),
+                caution: None,
+            },
+        ];
+        return ActionPlaybook {
+            headline: "Cursor state.vscdb 历史 KV 重建步骤".into(),
+            risk_summary: "传统 IDE 可能无法加载旧聊天。请提前核对 Agent Window 中需要的会话，保留原库备份。恢复会检查当前库，遇到冲突时请勿覆盖。".into(),
+            estimated_effect: estimated_effect_text(node),
+            steps,
+            suggest_vhdx_followup: false,
+            suggest_enable_sparse_vhd: false,
+        };
+    }
+
     if is_sqlite {
         let is_cursor_vscdb = node.provider_id == "cursor" && low.contains("state.vscdb");
+        let is_opencode_db = node.provider_id == "opencode" && low.contains("opencode.db");
+        let is_codex_thread_db = node.provider_id == "codex" && low.contains("thread_history");
         let mut steps = vec![ActionStep {
             step_number: 1,
             title: "第一步：先点击右上角「增量同步归档」永久备份对话记忆".into(),
-            description: "任何对客户端状态库执行 VACUUM、压缩或迁移的操作前，务必先将对话增量同步至 DiskWarden 本地 Zstd 归档库，确保记忆零丢失。".into(),
+            description: "先同步对话并核对导出结果。对客户端状态库执行 VACUUM、压缩或迁移前，请另行备份原库和相关日志。".into(),
             commands: Vec::new(),
             caution: None,
         }];
         if is_cursor_vscdb {
             steps.push(ActionStep {
                 step_number: 2,
-                title: "先在 Cursor 内清理旧对话 / 回收 Agent KV Blobs".into(),
-                description: "Cursor `state.vscdb` 即使很大，`freelist` 也常接近 0；必须先在 Cursor 内部删除陈旧 Composer 会话或按 `Ctrl+Shift+P` 触发 GC 释放内部键值页，VACUUM 才能压出大幅空间。".into(),
+                title: "切勿整文件删除 state.vscdb，仅清理旧 cursorDiskKV 后再 VACUUM".into(),
+                description: "`state.vscdb` 的 `ItemTable` 含登录态和窗口配置。发现 `~/.grok` 目录不能证明所有会话都已迁移。先在 Cursor 中核对历史和保留范围，清除不需要的会话后再评估 VACUUM。".into(),
                 commands: Vec::new(),
                 caution: Some("未清理内部 KV 前直接跑 SQLite VACUUM 往往只能省下少量空间。".into()),
+            });
+        } else if is_opencode_db {
+            steps.push(ActionStep {
+                step_number: 2,
+                title: "切勿整文件删除 opencode.db（内含凭据与密钥表）".into(),
+                description: "`opencode.db` 同时包含 `account`、`credential`、`env_secret` 等核心凭据表，严禁直接删文件！如需瘦身，请先退出 OpenCode 并备份数据库，仅清理陈旧的 `session`/`message`/`part`（或确认不再回退旧版后清理 V1 `part`）表数据，再执行 SQLite VACUUM。".into(),
+                commands: Vec::new(),
+                caution: Some("直接删除 opencode.db 会导致 OpenCode 账号、凭据与环境变量密钥全部丢失！".into()),
+            });
+        } else if is_codex_thread_db {
+            steps.push(ActionStep {
+                step_number: 2,
+                title: "先按月清理 sessions/YYYY/MM 旧会话，再重建投影库".into(),
+                description: "`thread_history_*.sqlite` 是 `~/.codex/sessions` 的 SQLite 投影副本（空闲页通常为 0%，直接 VACUUM 收益极小）。建议先按月归档/移走不需要的 `sessions/YYYY/MM` 旧会话目录，再退出 Codex 后备份并移走本文件让 Codex 自动按剩余会话重建。".into(),
+                commands: Vec::new(),
+                caution: None,
             });
         }
         steps.push(ActionStep {
@@ -887,13 +1113,108 @@ fn build_agent_state_playbook(node: &GovernanceNode, action: GovernanceAction) -
         steps.push(ActionStep {
             step_number: steps.len() + 1,
             title: "在 DiskWarden 勾选执行「SQLite 原地 VACUUM」或「NTFS 透明压缩」".into(),
-            description: "退出客户端后点击下方「进入风控预检执行」即可安全瘦身（NTFS 透明压缩完全可逆）。".into(),
+            description: "退出客户端，确认备份可读取，并留足临时空间。预检后执行，核对实际占用变化。".into(),
             commands: Vec::new(),
             caution: None,
         });
         return ActionPlaybook {
-            headline: format!("{} SQLite 状态库安全瘦身步骤", node.name),
+            headline: format!("{} SQLite 状态库整理步骤", node.name),
             risk_summary: "L3 核心对话与状态库：务必先归档并退出客户端后再执行 VACUUM 或压缩。".into(),
+            estimated_effect: estimated_effect_text(node),
+            steps,
+            suggest_vhdx_followup: false,
+            suggest_enable_sparse_vhd: false,
+        };
+    }
+
+    if node.id.starts_with("r1:antigravity:brain_") {
+        let steps = vec![
+            ActionStep {
+                step_number: 1,
+                title: "确认清理边界：主对话、transcript.jsonl 与工件文档全部保留".into(),
+                description: format!(
+                    "共 {} 项会话衍生文件。预检前请核对路径，确认未选中需要保留的 `conversations/*.pb`、`transcript.jsonl`、`.user_uploaded` 或会话根目录工件。",
+                    node.member_paths.len()
+                ),
+                commands: Vec::new(),
+                caution: Some("如当前 Antigravity 正在运行，请先退出 Antigravity 解除宿主进程锁后再执行清理。".into()),
+            },
+            ActionStep {
+                step_number: 2,
+                title: "先暂存备份，再决定是否永久销毁".into(),
+                description: "将目标移入同盘 `.diskwarden-trash`，在到期前重启 Antigravity 并核对历史对话和工件。".into(),
+                commands: Vec::new(),
+                caution: None,
+            },
+        ];
+        return ActionPlaybook {
+            headline: format!("{} 清理实施步骤", node.name),
+            risk_summary: "手动处理（L2 衍生缓存）：仅删过程截图/截断输出/沙箱/草稿，不删对话主记录与工件。".into(),
+            estimated_effect: estimated_effect_text(node),
+            steps,
+            suggest_vhdx_followup: false,
+            suggest_enable_sparse_vhd: false,
+        };
+    }
+
+    if node.id == "r1:cursor:grok_migrated_sessions" {
+        let steps = vec![
+            ActionStep {
+                step_number: 1,
+                title: "希望继续查阅旧会话时，可先演练 NTFS LZX 冷压缩".into(),
+                description: format!(
+                    "已筛选出 {} 个历史会话候选。核对实际路径和写入状态后，可选择 LZX 压缩，完成后请检查 Agent Window 能否读取所需会话。",
+                    node.member_paths.len()
+                ),
+                commands: vec![
+                    format!("diskwarden lzx-compress --path \"{}\" --dry-run", node.path),
+                    format!("diskwarden lzx-compress --path \"{}\"", node.path),
+                ],
+                caution: Some(
+                    "此目录可能是 Agent Window 历史对话的唯一副本，尤其是在重建 state.vscdb 后。暂存或删除可能使旧对话不可用。先退出 Cursor 和 grok-agents。".into(),
+                ),
+            },
+            ActionStep {
+                step_number: 2,
+                title: "若不再需要旧对话，可先归档并暂存备份".into(),
+                description: "请先同步归档并检查内容，另外保留需要的原始会话文件。选择「同盘暂存备份」后，请在到期前验证结果。".into(),
+                commands: Vec::new(),
+                caution: None,
+            },
+        ];
+        return ActionPlaybook {
+            headline: "Cursor Agent Host (.grok) 历史会话压缩与清理步骤".into(),
+            risk_summary: "可先评估 LZX 压缩。删除或暂存可能影响 Agent Window 历史，务必先核对是否为唯一副本。".into(),
+            estimated_effect: estimated_effect_text(node),
+            steps,
+            suggest_vhdx_followup: false,
+            suggest_enable_sparse_vhd: false,
+        };
+    }
+
+    if matches!(
+        node.id.as_str(),
+        "r1:claude_code:old_local_versions" | "r1:codex:old_sandbox_runners"
+    ) {
+        let steps = vec![
+            ActionStep {
+                step_number: 1,
+                title: "确认裁剪策略：仅保留最新 1 份，仅删除历史旧版二进制".into(),
+                description: format!("{}。无需手动挑选文件，DiskWarden 将按修改时间自动保留最新 1 份并跳过被进程锁定的活跃文件。", node.notes),
+                commands: Vec::new(),
+                caution: None,
+            },
+            ActionStep {
+                step_number: 2,
+                title: "退出对应 CLI 工具后执行「保留最新 N 项裁剪」".into(),
+                description: "点击下方「进入风控预检执行」即可精准移除冗余旧版本并写入审计日志。".into(),
+                commands: Vec::new(),
+                caution: None,
+            },
+        ];
+        return ActionPlaybook {
+            headline: format!("{} 实施步骤", node.name),
+            risk_summary: "手动处理（L2 旧版二进制裁剪）：仅删除历史版本残留，完整保留最新版本与活跃程序。".into(),
             estimated_effect: estimated_effect_text(node),
             steps,
             suggest_vhdx_followup: false,
@@ -915,15 +1236,15 @@ fn build_agent_state_playbook(node: &GovernanceNode, action: GovernanceAction) -
             },
             ActionStep {
                 step_number: 2,
-                title: "建议先执行「同盘暂存备份 (48h 可撤销)」作为备份".into(),
-                description: "点击下方「进入预检」先将这批僵尸工作区移入同盘 `.diskwarden-trash` 作为安全备份，重新打开 Cursor 验证当前项目与历史记录正常后，再永久销毁（48h 内可 1 秒原路还原）。".into(),
+                title: "建议先同盘暂存备份".into(),
+                description: "将确认闲置的工作区移入同盘 `.diskwarden-trash`，在到期前打开 Cursor 并核对当前项目与历史记录。".into(),
                 commands: Vec::new(),
                 caution: None,
             },
         ];
         return ActionPlaybook {
             headline: "Cursor 僵尸/超期工作区缓存手动处理步骤".into(),
-            risk_summary: "手动处理（建议暂存作为备份）：自动守护绝不动刀，建议先同盘暂存作为备份，验证 Cursor 正常后再永久清理。".into(),
+            risk_summary: "手动处理。建议先暂存备份，检查 Cursor 能否正常读取历史，再决定是否销毁。".into(),
             estimated_effect: estimated_effect_text(node),
             steps,
             suggest_vhdx_followup: false,
@@ -948,15 +1269,15 @@ fn build_agent_state_playbook(node: &GovernanceNode, action: GovernanceAction) -
             },
             ActionStep {
                 step_number: 2,
-                title: "建议先采用「同盘暂存备份 (48h 可撤销)」作为备份".into(),
-                description: "点击下方「进入预检」先同盘移入 `.diskwarden-trash` 作为备份，重启客户端确认历史状态无异常后再永久清理；48 小时内随时可在「暂存备份站」1 秒原路还原。".into(),
+                title: "建议先同盘暂存备份".into(),
+                description: "预检后将目标移入同盘 `.diskwarden-trash`，在到期前重启客户端并检查历史状态。如需还原，请先停用原路径。".into(),
                 commands: Vec::new(),
                 caution: None,
             },
         ];
         return ActionPlaybook {
             headline: format!("{} 手动清理与暂存备份步骤", node.name),
-            risk_summary: "手动处理（建议暂存作为备份）：系统绝不自动清理，建议先同盘暂存作为备份，确认无异常后再永久销毁。".into(),
+            risk_summary: "手动处理。建议先暂存备份，核对依赖后再决定是否销毁。".into(),
             estimated_effect: estimated_effect_text(node),
             steps,
             suggest_vhdx_followup: false,
@@ -971,6 +1292,24 @@ fn build_locked_playbook(node: &GovernanceNode) -> ActionPlaybook {
     let mut steps = Vec::new();
     let mut step_idx = 1usize;
 
+    // 若整个沙盒/Worktree 被保护锁定，但内部检测到可清理的构建缓存，优先提示可不删沙盒仅清构建缓存！
+    if node.ring == RingKind::AgentSprawl {
+        let (cache_cnt, _, cache_rec, _) = sandbox_cache_stats(node);
+        if cache_cnt > 0 && cache_rec > 0 {
+            steps.push(ActionStep {
+                step_number: step_idx,
+                title: format!(
+                    "无需解锁整沙盒：可先单独清理内部 {cache_cnt} 处构建缓存（省 {}）",
+                    format_bytes(cache_rec)
+                ),
+                description: "虽然整个沙盒/Worktree 目录当前命中风控锁（禁止整目录删除），但您可以直接展开本行点击「仅选内部构建缓存」，或切到「临时与构建缓存」环仅清理其内部构建缓存，完整保留沙盒源码、脚本与交付物。".into(),
+                commands: Vec::new(),
+                caution: None,
+            });
+            step_idx += 1;
+        }
+    }
+
     let has_orphan = node.lock_evidence.iter().any(|e| e.is_orphan_reapable);
     if has_orphan {
         steps.push(ActionStep {
@@ -978,7 +1317,7 @@ fn build_locked_playbook(node: &GovernanceNode) -> ActionPlaybook {
             title: "在风控预检弹窗中手动收割「僵尸孤儿进程」".into(),
             description: "DiskWarden 已确认占用此路径的是父终端已退出的僵尸子进程。勾选本行点击「五维风控预检并执行」（或下方按钮），在预检弹窗内二次确认「结束僵尸孤儿进程并解锁」。".into(),
             commands: Vec::new(),
-            caution: Some("自动守护绝不会杀进程，仅在你人工二次确认后才终止已验明的孤儿进程。".into()),
+            caution: Some("终止进程可能丢失尚未保存的数据。优先正常退出应用，再核对进程身份。".into()),
         });
         step_idx += 1;
     }
@@ -1000,6 +1339,38 @@ fn build_locked_playbook(node: &GovernanceNode) -> ActionPlaybook {
                         .map(|p| vec![format!("Get-Process -Id {p} | Format-List Id,ProcessName,Path")])
                         .unwrap_or_default(),
                     caution: None,
+                });
+                step_idx += 1;
+            }
+            LockKind::OwningProcessRunning => {
+                let pname = lk.process_name.as_deref().unwrap_or("宿主应用/关联进程");
+                let pid_str = lk.pid.map(|p| format!("PID {p} ")).unwrap_or_default();
+                steps.push(ActionStep {
+                    step_number: step_idx,
+                    title: format!("先正常退出正在运行的宿主或关联进程（{pid_str}{pname}）"),
+                    description: format!(
+                        "锁证据：{}。第0档严格准入规则禁止清理仍在运行中进程可能引用的缓存或临时目录，请先完全退出对应客户端/程序并刷新扫描。",
+                        lk.detail
+                    ),
+                    commands: lk
+                        .pid
+                        .map(|p| vec![format!("Get-Process -Id {p} | Format-List Id,ProcessName,Path")])
+                        .unwrap_or_default(),
+                    caution: Some("宿主应用后台托盘或子进程未完全退出时，缓存仍可能被实时引用，切勿强删！".into()),
+                });
+                step_idx += 1;
+            }
+            LockKind::ActiveFileHandle => {
+                let locked_target = lk.ref_file.as_deref().unwrap_or(&node.path);
+                steps.push(ActionStep {
+                    step_number: step_idx,
+                    title: "关闭持有该缓存文件或目录句柄的运行中程序/终端".into(),
+                    description: format!(
+                        "锁证据：{}。操作系统内核检测到 `{locked_target}` 当前仍存在未释放的活跃句柄（如内存映射缓存、只读句柄、提权进程或终端工作目录），请先关闭相关程序、构建任务或终端后再刷新扫描。",
+                        lk.detail
+                    ),
+                    commands: Vec::new(),
+                    caution: Some("即使命令行未直接包含该路径，内核活跃句柄仍表明该缓存正被运行态引用，严禁绕过直接删除！".into()),
                 });
                 step_idx += 1;
             }
@@ -1060,7 +1431,7 @@ fn build_locked_playbook(node: &GovernanceNode) -> ActionPlaybook {
                 steps.push(ActionStep {
                     step_number: step_idx,
                     title: "等待 AI 沙盒租约到期或由任务端主动回收".into(),
-                    description: format!("{}（租约文件：`{lease}`）。租约到期后会转入手动处理（建议先同盘暂存作为备份，自动守护不会直接动刀）；若任务已提前结束，可删除租约文件或调用 MCP `reclaim_completed_scratch`。", lk.detail),
+                    description: format!("{}（租约文件 `{lease}`）。保留租约与交付物规则。任务结束后可用 MCP `reclaim_completed_scratch` 和 `dry_run=true` 预览范围，再核对操作结果。", lk.detail),
                     commands: Vec::new(),
                     caution: None,
                 });
@@ -1116,7 +1487,7 @@ fn build_generic_playbook(node: &GovernanceNode, action: GovernanceAction) -> Ac
             steps.push(ActionStep {
                 step_number: 2,
                 title: "决定处理方式（保留 / 跨盘迁移 / 暂存作为备份）".into(),
-                description: "若确认可回收且存在其他可用策略，建议先在右侧「治理策略」下拉中切换为「同盘暂存备份 (48h 可撤销)」作为安全备份，或选择「跨盘迁移 + Junction」后再勾选执行。".into(),
+                description: "若当前项支持，可选择「同盘暂存备份」保留副本，或评估「跨盘迁移 + Junction」对应用路径的影响。".into(),
                 commands: Vec::new(),
                 caution: None,
             });
@@ -1124,7 +1495,7 @@ fn build_generic_playbook(node: &GovernanceNode, action: GovernanceAction) -> Ac
         (RestoreCostTier::L3, _) => {
             steps.push(ActionStep {
                 step_number: 1,
-                title: "核心保护资产：优先归档/备份再做无损优化".into(),
+                title: "核心保护资产应先归档或备份".into(),
                 description: format!(
                     "该资产属于 L3 不可再生/核心资产，当前推荐策略为「{}」。若是 AI 客户端目录，请先点击右上角「增量同步归档」。",
                     action.label()
@@ -1161,18 +1532,18 @@ fn build_generic_playbook(node: &GovernanceNode, action: GovernanceAction) -> Ac
             steps.push(ActionStep {
                 step_number: 2,
                 title: if suggest_backup {
-                    "建议先通过「同盘暂存备份 (48h 可撤销)」作为备份（支持先 Dry-Run 演练）".into()
+                    "先演练，再按需执行「同盘暂存备份」".into()
                 } else {
-                    "通过五维风控预检安全执行（支持先 Dry-Run 演练）".into()
+                    "先演练并核对预检结果".into()
                 },
                 description: if suggest_backup {
-                    "点击下方「进入预检」，DiskWarden 将复核进程句柄锁与保护规则后，将目标毫秒级移入同盘 `.diskwarden-trash` 作为安全备份；48 小时内随时可在「暂存备份站」1 秒无损还原，确认无碍后再永久销毁。".into()
+                    "核对占用进程和保留规则。暂存后文件仍占用原盘，请在到期前验证并按需还原。若原路径已有新文件，请保留双方数据。".into()
                 } else {
                     "点击下方「进入风控预检执行」，DiskWarden 将实时复核进程句柄锁、Docker 挂载与保留规则后再落地执行并写入审计日志。".into()
                 },
                 commands: Vec::new(),
                 caution: if action == GovernanceAction::FastPurge {
-                    Some("`fast_purge` 属于不可逆直删；若希望留一份备份，可先切换为「同盘暂存备份 (48h 可撤销)」。".into())
+                    Some("`fast_purge` 直接删除且无法撤销。如需保留副本，请先选择「同盘暂存备份」。".into())
                 } else {
                     None
                 },
@@ -1181,17 +1552,17 @@ fn build_generic_playbook(node: &GovernanceNode, action: GovernanceAction) -> Ac
     }
 
     let risk_summary = match node.effective_tier {
-        RestoreCostTier::L0 => "自动直清 (L0 零恢复成本)：删后无副作用，适合直接回收。".into(),
+        RestoreCostTier::L0 => "L0 恢复成本较低。新安装默认只监测，启用清理授权后，守护可永久删除通过检查的候选。".into(),
         RestoreCostTier::L2 => {
             if action == GovernanceAction::SameVolumeTrash
                 || node.recommended_action == GovernanceAction::SameVolumeTrash
             {
-                "手动处理（建议暂存作为备份）：自动守护绝不动刀，建议先执行「同盘暂存备份 (48h 可撤销)」作为安全备份，确认无异常后再永久清理。".into()
+                "L2 手动处理。建议先同盘暂存备份。已授权的守护可销毁到期暂存，请在到期前核对。".into()
             } else {
-                "手动处理（L2 中高重建成本）：绝不自动清理，需按步骤人工确认后操作。".into()
+                "L2 手动处理。可能需要重新构建或下载，请人工核对后操作。".into()
             }
         }
-        RestoreCostTier::L3 => "核心保护资产 (L3)：禁止自动删除，优先采用无损压缩或跨盘透明迁移。".into(),
+        RestoreCostTier::L3 => "L3 核心保护资产。先备份，再评估压缩或跨盘迁移。".into(),
     };
 
     ActionPlaybook {

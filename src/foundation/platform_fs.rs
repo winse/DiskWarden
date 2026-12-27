@@ -1,9 +1,12 @@
 pub use crate::platform_fs::{
-    check_write_permission, create_directory_junction, format_bytes, format_bytes_signed,
-    get_dir_size_info, get_file_size_info, get_free_disk_bytes, is_ntfs_compressed,
-    is_reparse_point, is_windows, list_disk_drives, move_path_cross_volume,
-    remove_directory_junction, same_volume, walk_tree_visit, FileSizeInfo, TreeEntry,
+    check_write_permission, create_directory_junction, decode_utf8_or_oem_output,
+    decode_windows_oem_output, format_bytes, format_bytes_signed, get_dir_size_info,
+    get_file_size_info, get_free_disk_bytes, is_ntfs_compressed, is_reparse_point, is_windows,
+    list_disk_drives, move_path_cross_volume, remove_directory_junction, same_volume,
+    walk_tree_visit, FileSizeInfo, TreeEntry,
 };
+#[cfg(windows)]
+pub use crate::platform_fs::decode_windows_codepage;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -11,6 +14,31 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// 规范化路径或盘符文本为统一驱动器键（Windows 返回大写 `C:`，非 Windows 对绝对路径返回 `/`）
+pub fn extract_drive_key(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.contains("://") {
+        return None;
+    }
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(s);
+    if stripped.starts_with(r"\\")
+        || stripped.starts_with("UNC\\")
+        || stripped.starts_with("unc\\")
+    {
+        return None;
+    }
+    let b = stripped.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        if b.len() == 2 || b[2] == b'\\' || b[2] == b'/' {
+            return Some(format!("{}:", (b[0] as char).to_ascii_uppercase()));
+        }
+    }
+    if stripped.starts_with('/') {
+        return Some("/".to_string());
+    }
+    None
+}
 
 /// 规范化路径为统一可比对小写键（Windows 去除 \\?\ 前缀与尾部反斜杠）
 pub fn normalize_path_key(path: &Path) -> String {
@@ -30,6 +58,63 @@ pub fn normalize_path_key(path: &Path) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+/// 仅用于统计和去重，展开本地 SUBST 映射。保留原操作路径，不穿透目录联接。
+pub fn storage_path_key(path: &Path) -> String {
+    let key = normalize_path_key(path);
+    #[cfg(windows)]
+    {
+        let mut key = key;
+        for _ in 0..26 {
+            let Some(drive) = extract_drive_key(&key) else { break };
+            let Some(root) = subst_target(&drive) else { break };
+            key = format!("{}{}", root, &key[2..]);
+        }
+        key
+    }
+    #[cfg(not(windows))]
+    { key }
+}
+
+#[cfg(windows)]
+fn subst_target(drive: &str) -> Option<String> {
+    use std::cell::RefCell;
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+    // 避免每帧按文件查询盘符。短期缓存后重新检查动态改挂。
+    thread_local! {
+        static CACHE: RefCell<HashMap<String, (Instant, Option<String>)>> = RefCell::new(HashMap::new());
+    }
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((when, root)) = cache.get(drive) {
+            if when.elapsed() < Duration::from_secs(2) { return root.clone(); }
+        }
+        let wide: Vec<_> = drive.encode_utf16().chain(Some(0)).collect();
+        let mut buf = [0u16; 4096];
+        let n = unsafe { QueryDosDeviceW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        let end = buf[..n as usize].iter().position(|&c| c == 0).unwrap_or(n as usize);
+        let target = String::from_utf16_lossy(&buf[..end]);
+        let mapped = target.strip_prefix(r"\??\")
+            .filter(|p| extract_drive_key(p).is_some_and(|d| d.len() == 2))
+            .map(|p| normalize_path_key(Path::new(p)));
+        cache.insert(drive.to_string(), (Instant::now(), mapped.clone()));
+        mapped
+    })
+}
+
+/// 普通盘覆盖该卷，映射盘只覆盖映射的子树，不能按文件名前缀匹配。
+pub fn path_belongs_to_drive(path: &str, target: &str) -> bool {
+    let Some(drive) = extract_drive_key(target) else { return false };
+    if extract_drive_key(path).as_ref() == Some(&drive) { return true; }
+    #[cfg(windows)]
+    {
+        let root = storage_path_key(Path::new(&drive));
+        let key = storage_path_key(Path::new(path));
+        key == root || key.strip_prefix(&root).is_some_and(|tail| tail.starts_with('\\'))
+    }
+    #[cfg(not(windows))]
+    { false }
 }
 
 /// 判断 candidate 是否等于 root 或位于 root 子树下（基于路径键，不访问磁盘）
@@ -340,7 +425,18 @@ pub fn get_file_identity(path: &Path) -> Option<FileIdentity> {
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub fn get_file_identity(path: &Path) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).ok()?;
+    Some(FileIdentity {
+        volume_serial: meta.dev() as u32,
+        file_index: meta.ino(),
+        num_links: meta.nlink() as u32,
+    })
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn get_file_identity(_path: &Path) -> Option<FileIdentity> {
     None
 }

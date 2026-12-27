@@ -68,6 +68,8 @@ pub struct AssetNode {
     #[serde(default)]
     pub bloat_warnings: Vec<String>,
     #[serde(default)]
+    pub latest_mtime: f64,
+    #[serde(default)]
     pub scanning: bool,
 }
 
@@ -153,7 +155,7 @@ pub struct PreflightReport {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct AffectedPathDetail {
     pub path: String,
-    /// "deleted" | "trashed" | "restored" | "purged" | "kept" | "deduplicated" | "skipped" | "failed" | "updated" | "dry_run"
+    /// "deleted" | "trashed" | "staged_pending" | "restored" | "restored_pending" | "needs_recovery" | "purged" | "kept" | "deduplicated" | "skipped" | "failed" | "updated" | "dry_run"
     #[serde(default)]
     pub outcome: String,
     #[serde(default)]
@@ -164,13 +166,31 @@ pub struct AffectedPathDetail {
     pub note: String,
 }
 
+impl AffectedPathDetail {
+    pub fn needs_attention(&self) -> bool {
+        matches!(self.outcome.as_str(), "partial" | "failed" | "skipped" | "blocked"
+            | "staged_pending" | "restored_pending" | "needs_recovery")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DiffItem {
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub estimated_reclaim_bytes: Option<u64>,
+    #[serde(default)]
+    pub staged_bytes: u64,
+    /// Measured or estimated change per volume. Positive means space released.
+    #[serde(default)]
+    pub volume_delta_bytes: std::collections::BTreeMap<String, i64>,
+    #[serde(default)]
+    pub space_basis: String,
     pub path: String,
     pub tool_id: String,
     pub strategy: String,
     pub reversible: bool,
-    pub status: String, // "success" | "skipped" | "failed" | "dry_run"
+    pub status: String, // "success" | "partial" | "skipped" | "failed" | "dry_run"
     pub before_logical_bytes: u64,
     pub before_disk_bytes: u64,
     pub after_logical_bytes: u64,
@@ -202,6 +222,18 @@ pub struct DiffItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DiffReport {
+    #[serde(default)]
+    pub accounting_version: u8,
+    #[serde(default)]
+    pub estimated_reclaim_bytes: u64,
+    #[serde(default)]
+    pub total_staged_bytes: u64,
+    #[serde(default)]
+    pub volume_delta_bytes: std::collections::BTreeMap<String, i64>,
+    #[serde(default)]
+    pub unknown_items: usize,
+    #[serde(default)]
+    pub audit_error: Option<String>,
     pub operation_id: String,
     pub created_at: String,
     pub dry_run: bool,
@@ -282,7 +314,7 @@ impl DiffReport {
             "guardian_auto_scheduled" => "定时自动守护",
             "guardian_manual" => "手动守护巡检",
             "gui_manual" => "五环手动治理",
-            "trash_restore" => "暂存 1 秒还原",
+            "trash_restore" => "暂存还原",
             "trash_purge" => "暂存永久销毁",
             "trash_purge_expired" => "到期暂存清理",
             "undo_operation" => "一键撤销回滚",
@@ -334,7 +366,7 @@ impl DiffReport {
             match it.status.as_str() {
                 "success" => ok += 1,
                 "skipped" => skipped += 1,
-                "failed" => failed += 1,
+                "failed" | "partial" => failed += 1,
                 "dry_run" => dry += 1,
                 _ => {}
             }
@@ -342,15 +374,20 @@ impl DiffReport {
         (ok, skipped, failed, dry)
     }
 
+    /// counts() retains the combined error count for CLI exit codes.
+    pub fn partial_count(&self) -> usize {
+        self.items.iter().filter(|i| i.status == "partial").count()
+    }
+
     pub fn effective_summary(&self) -> String {
         if !self.summary.is_empty() {
             return self.summary.clone();
         }
         let (ok, skipped, failed, dry) = self.counts();
-        let saved = crate::platform_fs::format_bytes_signed(self.total_saved_disk_bytes);
+        let saved = self.space_label();
         if self.dry_run {
             format!(
-                "演练 {} 项（预计空间变化 {}，耗时 {:.2}s）",
+                "演练 {} 项（{}，耗时 {:.2}s）",
                 dry.max(self.items.len()),
                 saved,
                 self.total_duration_seconds
@@ -362,11 +399,15 @@ impl DiffReport {
             if skipped > 0 {
                 parts.push(format!("跳过 {skipped} 项"));
             }
-            if failed > 0 {
-                parts.push(format!("失败 {failed} 项"));
+            let partial = self.partial_count();
+            if partial > 0 {
+                parts.push(format!("部分完成 {partial} 项"));
+            }
+            if failed > partial {
+                parts.push(format!("失败 {} 项", failed - partial));
             }
             format!(
-                "{} · 空间变化 {} · 耗时 {:.2}s",
+                "{} · {} · 耗时 {:.2}s",
                 parts.join(" / "),
                 saved,
                 self.total_duration_seconds
@@ -375,7 +416,7 @@ impl DiffReport {
     }
 
     pub fn render_markdown(&self) -> String {
-        use crate::platform_fs::{format_bytes, format_bytes_signed};
+        use crate::platform_fs::format_bytes;
         let mut md = String::new();
         md.push_str(&format!("# DiskWarden 操作审计详情：{}\n\n", self.effective_title()));
         md.push_str(&format!("- **操作 ID**: `{}`\n", self.operation_id));
@@ -392,10 +433,10 @@ impl DiffReport {
             md.push_str(&format!("- **关联原操作 ID**: `{rid}`\n"));
         }
         md.push_str(&format!(
-            "- **空间变化**: {} -> {}（净释放 {}，耗时 {:.2}s）\n",
+            "- **空间变化**: {} -> {}（{}，耗时 {:.2}s）\n",
             format_bytes(self.total_before_disk_bytes),
             format_bytes(self.total_after_disk_bytes),
-            format_bytes_signed(self.total_saved_disk_bytes),
+            self.space_label(),
             self.total_duration_seconds
         ));
         md.push_str(&format!("- **摘要**: {}\n\n", self.effective_summary()));
@@ -429,10 +470,10 @@ impl DiffReport {
                 md.push_str(&format!("- **规则/提供器**: `{}`\n", it.tool_id));
             }
             md.push_str(&format!(
-                "- **体积变化**: {} -> {}（释放 {}，耗时 {:.3}s）\n",
+                "- **体积变化**: {} -> {}（{}，耗时 {:.3}s）\n",
                 format_bytes(it.before_disk_bytes),
                 format_bytes(it.after_disk_bytes),
-                format_bytes_signed(it.saved_disk_bytes),
+                it.space_label(),
                 it.duration_seconds
             ));
             if let Some(q) = &it.quarantine_path {

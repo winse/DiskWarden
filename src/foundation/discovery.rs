@@ -3,6 +3,7 @@ use crate::config::DiskWardenConfig;
 use crate::foundation::platform_fs::{
     normalize_path_key, query_wsl_registry_distros, WslRegistryDistro,
 };
+use crate::foundation::rule_manager::expand_rule_path;
 use crate::foundation::types::RulesConfig;
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
@@ -311,7 +312,7 @@ impl AutoDiscovery {
 
         // 1. 用户显式配置的额外工程根（始终保留）
         for r in &rules.extra_workspace_roots {
-            let p = PathBuf::from(r.trim());
+            let p = expand_rule_path(r);
             if p.is_dir() {
                 explicit.push(p);
             }
@@ -369,7 +370,7 @@ impl AutoDiscovery {
         }
 
         // 5. 常见开发盘符根目录下的经典开发根名探测（仅当存在且非空）
-        let common_names = ["frameworks", "winsegit", "projects", "repos", "workspace", "workspaces", "src", "dev"];
+        let common_names = ["projects", "repos", "workspace", "workspaces", "src", "dev"];
         for drive in crate::foundation::platform_fs::list_disk_drives() {
             let root = PathBuf::from(&drive.root);
             for name in common_names {
@@ -385,7 +386,7 @@ impl AutoDiscovery {
             .sandbox_roots
             .iter()
             .filter(|s| s.enabled && s.entry_glob.is_none())
-            .map(|s| normalize_path_key(Path::new(s.path.trim())))
+            .map(|s| normalize_path_key(&expand_rule_path(&s.path)))
             .collect();
 
         // 合并去重：排除被更浅有效根包含的重复子路径，最多取前 10 个
@@ -490,7 +491,7 @@ fn is_system_or_noise_dir(p: &Path) -> bool {
     blocked.iter().any(|b| low.contains(b))
 }
 
-/// 将深层项目路径（如 D:\frameworks\palantir\202510\foundry-client）收敛到合理的工程根目录（如 D:\frameworks 或 E:\winsegit）
+/// 将深层项目路径（如 D:\projects\group\example）收敛到合理的工程根目录（如 D:\projects）
 fn collapse_to_workspace_root(path: &Path) -> Option<PathBuf> {
     let mut parts = Vec::new();
     let mut prefix_root = PathBuf::new();
@@ -505,7 +506,7 @@ fn collapse_to_workspace_root(path: &Path) -> Option<PathBuf> {
     if parts.is_empty() {
         return None;
     }
-    // 对 C:\Users\<user>\<folder> 必须至少 3 层（绝不收敛到 C:\Users\<user> 整个家目录）；其它盘（D:\frameworks、E:\winsegit）保留 1 层
+    // 对 C:\Users\<user>\<folder> 必须至少 3 层（绝不收敛到 C:\Users\<user> 整个家目录）；其它盘保留 1 层
     let keep = if parts[0].to_string_lossy().eq_ignore_ascii_case("users") {
         if parts.len() < 3 {
             return None;

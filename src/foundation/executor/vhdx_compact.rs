@@ -1,5 +1,7 @@
 use crate::adapters::home_dir;
-use crate::foundation::platform_fs::{format_bytes, launch_elevated_self};
+use crate::foundation::platform_fs::{
+    decode_utf8_or_oem_output, decode_windows_oem_output, format_bytes, launch_elevated_self,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -57,7 +59,7 @@ pub fn query_running_wsl_used_bytes(distro_name: &str) -> Option<u64> {
     if !out.status.success() {
         return None;
     }
-    let txt = String::from_utf8_lossy(&out.stdout);
+    let txt = decode_utf8_or_oem_output(&out.stdout);
     // Filesystem 1B-blocks Used Available Use% Mounted on
     for line in txt.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
@@ -267,8 +269,8 @@ fn run_cmd_hidden(program: &str, args: &[&str]) -> Result<(bool, String), std::i
     let out = cmd.output()?;
     let combined = format!(
         "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        decode_windows_oem_output(&out.stdout),
+        decode_windows_oem_output(&out.stderr)
     );
     Ok((out.status.success(), combined))
 }
@@ -282,14 +284,6 @@ fn write_result(result_file: Option<&Path>, res: &VhdxCompactResult) {
 }
 
 fn decode_wsl_output(raw: &[u8]) -> String {
-    // wsl.exe 默认输出 UTF-16LE，兼容 UTF-8
-    if raw.len() >= 2 && raw.len() % 2 == 0 && raw.iter().skip(1).step_by(2).filter(|&&b| b == 0).count() > raw.len() / 4 {
-        let u16s: Vec<u16> = raw
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        String::from_utf16_lossy(&u16s).trim_start_matches('\u{feff}').to_string()
-    } else {
-        String::from_utf8_lossy(raw).into_owned()
-    }
+    // wsl.exe 默认输出 UTF-16LE，兼容 UTF-8 与系统 OEM 代码页
+    decode_utf8_or_oem_output(raw)
 }

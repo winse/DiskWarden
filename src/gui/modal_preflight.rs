@@ -29,6 +29,7 @@ pub struct PreflightModalItem {
     pub action: GovernanceAction,
     pub destination: Option<String>,
     pub live_locks: Vec<LockEvidence>,
+    pub space_preview: String,
 }
 
 impl DiskWardenApp {
@@ -126,7 +127,7 @@ impl DiskWardenApp {
                     }
                     ui.label(
                         RichText::new(format!(
-                            "已选 {} 项 · 预计可释放 {}",
+                            "已选 {} 项 · 预计释放已知小计 {}",
                             modal.items.len(),
                             format_bytes(modal.total_reclaim_est)
                         ))
@@ -172,9 +173,7 @@ impl DiskWardenApp {
                                                 .strong(),
                                         );
                                         ui.label(
-                                            RichText::new(format_bytes(
-                                                item.node.reclaimable_bytes.max(item.node.disk_bytes),
-                                            ))
+                                            RichText::new(&item.space_preview)
                                             .color(ACCENT_CYAN_TEXT)
                                             .size(12.0),
                                         );
@@ -428,6 +427,89 @@ impl DiskWardenApp {
                         }
                     });
 
+                let has_cursor_kv_prune = modal
+                    .items
+                    .iter()
+                    .any(|it| it.action == GovernanceAction::CursorKvPruneRebuild);
+                let has_grok_migrated_delete = modal.items.iter().any(|it| {
+                    it.node.id == "r1:cursor:grok_migrated_sessions"
+                        && matches!(
+                            it.action,
+                            GovernanceAction::SameVolumeTrash
+                                | GovernanceAction::FastPurge
+                                | GovernanceAction::SafeQuarantine
+                        )
+                });
+                let has_lzx_compress = modal
+                    .items
+                    .iter()
+                    .any(|it| it.action == GovernanceAction::NtfsLzxCompress);
+
+                if has_cursor_kv_prune {
+                    ui.add_space(8.0);
+                    Frame::new()
+                        .fill(ACCENT_AMBER_BG)
+                        .stroke(Stroke::new(1.0, ACCENT_AMBER))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "⚠️ 界面可见性告警（Cursor state.vscdb 瘦身）：执行后在 Cursor 传统 IDE 侧边栏将看不到旧对话（提示 \"Chat could not be loaded\"），请先确认需要的历史已在 Cursor Agent Window 中可读。原库会单独备份，若当前库已有新写入，恢复将中止并保留双方。",
+                                    )
+                                    .color(ACCENT_AMBER_TEXT)
+                                    .size(11.5)
+                                    .strong(),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+
+                if has_grok_migrated_delete {
+                    ui.add_space(8.0);
+                    Frame::new()
+                        .fill(ACCENT_AMBER_BG)
+                        .stroke(Stroke::new(1.0, ACCENT_AMBER))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "⚠️ 唯一副本告警（~/.grok 迁移会话）：本目录直接支撑 Cursor Agent Window 展示历史对话；若你已对 state.vscdb 执行过瘦身，清理此项后 Agent Window 中超 7 天的旧对话也将一并消失！如需省空间同时保留对话，建议改用「NTFS LZX 高压冷压缩 (可逆)」。",
+                                    )
+                                    .color(ACCENT_AMBER_TEXT)
+                                    .size(11.5)
+                                    .strong(),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+
+                if has_lzx_compress {
+                    ui.add_space(8.0);
+                    Frame::new()
+                        .fill(ACCENT_BLUE_BG)
+                        .stroke(Stroke::new(1.0, ACCENT_BLUE))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "ℹ NTFS LZX 高压冷压缩（无损可逆）：对冷会话/历史大文件执行 Windows WOF LZX 压缩（约 4~5 倍压缩率），对近期活跃文件自动使用写入友好的常规压缩并跳过 WAL/SHM。Cursor Agent Window 等客户端直接透明读取、零内容丢失，随时可一键解压还原。",
+                                    )
+                                    .color(ACCENT_BLUE_TEXT)
+                                    .size(11.5),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+
                 if modal.has_vhdx_uac {
                     ui.add_space(8.0);
                     Frame::new()
@@ -501,7 +583,7 @@ impl DiskWardenApp {
                         ui.add_enabled(can_exec, exec_btn),
                         "确认执行本批磁盘治理",
                         "按预检清单中每项所选策略正式执行空间治理（自动跳过「仅诊断 / 保护」项），写入持久化操作审计并在完成后自动重新扫描刷新空间。",
-                        "确认全部条目无阻断锁后点击执行；同盘暂存可在「暂存备份站」1 秒还原，跨盘隔离、NTFS 压缩和 Junction 可在「操作审计日志」一键撤销还原。",
+                        "确认全部条目无阻断锁后点击执行；同盘暂存可在「暂存备份站」核验后还原，跨盘隔离、NTFS 压缩和 Junction 可在「操作审计日志」一键撤销还原。",
                         exec_disabled_reason,
                     )
                     .clicked()
@@ -519,7 +601,7 @@ impl DiskWardenApp {
                             styled_btn("Dry-Run 演练", BG_CONTROL, BORDER_CONTROL, TEXT_PRIMARY),
                         ),
                         "Dry-Run 模拟演练",
-                        "完整走一遍当前批次的治理检查与空间测算并生成演练审计记录，但绝不删除、移动、压缩或改动磁盘上的任何真实文件。",
+                        "完整走一遍当前批次的治理检查与空间测算并生成演练审计记录，不删除、移动或压缩所选目标。",
                         "正式执行批量或大体积清理前建议先点此演练一次；演练结果会保存在「操作审计日志」并标注 Dry-Run。",
                         dry_disabled_reason,
                     )

@@ -1,6 +1,6 @@
 use crate::foundation::audit_store::{AuditStore, GuardianRunRecord};
 use crate::foundation::platform_fs::{
-    format_bytes, format_bytes_signed, format_rfc3339_local, system_path_exists_cached,
+    format_bytes, format_rfc3339_local, system_path_exists_cached,
 };
 use crate::foundation::types::RingKind;
 use crate::gui::theme_icons::*;
@@ -69,6 +69,7 @@ impl OperationDetailModalState {
             summary: run.summary.clone(),
             guardian_run_id: Some(run.run_id.clone()),
             related_operation_id: None,
+            ..Default::default()
         };
         Self::from_report(report, Some(run))
     }
@@ -176,14 +177,16 @@ impl DiskWardenApp {
         let mut pending_purge_q_op: Option<String> = None;
 
         let op = state.report.clone();
-        let (ok_cnt, skip_cnt, fail_cnt, dry_cnt) = op.counts();
+        let (ok_cnt, skip_cnt, issue_cnt, dry_cnt) = op.counts();
+        let partial_cnt = op.partial_count();
+        let fail_cnt = issue_cnt.saturating_sub(partial_cnt);
         let total_affected_paths: usize = op.items.iter().map(|i| i.affected_paths.len()).sum();
 
         let can_undo = !op.dry_run
             && op.items.iter().any(|i| {
                 matches!(
                     i.strategy.as_str(),
-                    "ntfs_compress" | "safe_quarantine" | "relocate_junction"
+                    "ntfs_compress" | "ntfs_lzx_compress" | "safe_quarantine" | "relocate_junction"
                 ) && i.status == "success"
                     && !i.undone
             });
@@ -253,6 +256,8 @@ impl DiskWardenApp {
                     draw_pill(ui, op.effective_source_label(), src_bg, src_fg);
                     if op.dry_run {
                         draw_pill(ui, "Dry-Run 演练", ACCENT_CYAN_BG, ACCENT_CYAN_TEXT);
+                    } else if partial_cnt > 0 {
+                        draw_pill(ui, &format!("部分完成 {partial_cnt} 项"), ACCENT_AMBER_BG, ACCENT_AMBER_TEXT);
                     } else if fail_cnt > 0 {
                         draw_pill(ui, &format!("含 {fail_cnt} 项失败"), ACCENT_ROSE_BG, ACCENT_ROSE_TEXT);
                     } else if skip_cnt > 0 {
@@ -349,7 +354,7 @@ impl DiskWardenApp {
                             ui.label(
                                 RichText::new(format!(
                                     "净空间变化 {}",
-                                    format_bytes_signed(op.total_saved_disk_bytes)
+                                    op.space_label()
                                 ))
                                 .color(saved_col)
                                 .size(12.5)
@@ -358,8 +363,9 @@ impl DiskWardenApp {
                             let dist = if op.dry_run {
                                 format!("演练 {} 项 · 具体路径 {} 条", dry_cnt.max(op.items.len()), total_affected_paths)
                             } else {
+                                let partial = if partial_cnt > 0 { format!(" · 部分完成 {partial_cnt}") } else { String::new() };
                                 format!(
-                                    "成功 {ok_cnt} · 跳过 {skip_cnt} · 失败 {fail_cnt} · 具体路径 {total_affected_paths} 条"
+                                    "成功 {ok_cnt} · 跳过 {skip_cnt}{partial} · 失败 {fail_cnt} · 具体路径 {total_affected_paths} 条"
                                 )
                             };
                             ui.label(RichText::new(dist).color(TEXT_MUTED).size(11.5));
@@ -431,11 +437,11 @@ impl DiskWardenApp {
                             "支持按资产名称、具体文件路径、规则 ID 或结果说明实时过滤下方明细。",
                             "输入路径片段或文件名即可快速定位。",
                         );
-                        if skip_cnt > 0 || fail_cnt > 0 {
+                        if skip_cnt > 0 || issue_cnt > 0 {
                             btn_tip(
-                                sleek_checkbox(ui, &mut state.only_issues, "仅看跳过 / 失败"),
-                                "仅显示跳过或失败项",
-                                "过滤掉已成功项，集中查看被风控锁跳过或执行失败的条目及具体原因。",
+                                sleek_checkbox(ui, &mut state.only_issues, "仅看需要核对的项目"),
+                                "显示部分完成、跳过及失败项",
+                                "查看部分完成、待核对、受保护或执行失败的条目及相关原因。",
                                 "勾选聚焦异常项，取消恢复显示全部。",
                             );
                         }
@@ -491,11 +497,11 @@ impl DiskWardenApp {
                         let mut shown = 0usize;
                         for (idx, it) in op.items.iter().enumerate() {
                             if state.only_issues
-                                && !matches!(it.status.as_str(), "failed" | "skipped")
+                                && !matches!(it.status.as_str(), "failed" | "partial" | "skipped" | "blocked")
                                 && !it
                                     .affected_paths
                                     .iter()
-                                    .any(|p| matches!(p.outcome.as_str(), "failed" | "skipped"))
+                                    .any(|p| p.needs_attention())
                             {
                                 continue;
                             }
@@ -522,7 +528,7 @@ impl DiskWardenApp {
 
                             let border_col = match it.status.as_str() {
                                 "failed" => ACCENT_ROSE,
-                                "skipped" => ACCENT_AMBER,
+                                "partial" | "skipped" => ACCENT_AMBER,
                                 _ => BORDER_SUBTLE,
                             };
 
@@ -599,7 +605,7 @@ impl DiskWardenApp {
                                         ui.label(
                                             RichText::new(format!(
                                                 "净变化 {}",
-                                                format_bytes_signed(it.saved_disk_bytes)
+                                                it.space_label()
                                             ))
                                             .color(delta_col)
                                             .size(11.3)
@@ -677,10 +683,7 @@ impl DiskWardenApp {
                                             .iter()
                                             .filter(|ap| {
                                                 if state.only_issues
-                                                    && !matches!(
-                                                        ap.outcome.as_str(),
-                                                        "failed" | "skipped"
-                                                    )
+                                                    && !ap.needs_attention()
                                                 {
                                                     return false;
                                                 }

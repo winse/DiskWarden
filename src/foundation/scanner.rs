@@ -1,6 +1,7 @@
 use crate::foundation::platform_fs::{
     estimate_cluster_waste, get_file_size_info, is_ntfs_compressed, is_reparse_point,
 };
+use crate::platform_fs::WOF_WALK_PROBE_MIN_BYTES;
 use crate::foundation::types::{RetainRuleSpec, WorkspaceArtifactRuleSpec};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
@@ -104,17 +105,17 @@ fn walk_tree_stats_fast(root: &Path) -> TreeAggregate {
                 continue;
             }
             let size = meta.len();
-            let disk = if compressed {
-                let p = entry.path();
-                get_file_size_info(&p).disk_bytes
+            let (disk, eff_compressed) = if compressed || size >= WOF_WALK_PROBE_MIN_BYTES {
+                let info = get_file_size_info(&entry.path());
+                (info.disk_bytes, compressed || info.ntfs_compressed)
             } else {
-                size
+                (size, false)
             };
             agg.logical_bytes += size;
             agg.disk_bytes += disk;
-            agg.cluster_waste_bytes += estimate_cluster_waste(size, disk, compressed);
+            agg.cluster_waste_bytes += estimate_cluster_waste(size, disk, eff_compressed);
             agg.file_count += 1;
-            agg.ntfs_compressed |= compressed;
+            agg.ntfs_compressed |= eff_compressed;
         }
     }
     agg
@@ -178,16 +179,17 @@ pub fn scan_tree_aggregate(root: &Path) -> TreeAggregate {
                 subdirs.push(entry.path());
             } else {
                 let size = meta.len();
-                let disk = if compressed {
-                    get_file_size_info(&entry.path()).disk_bytes
+                let (disk, eff_compressed) = if compressed || size >= WOF_WALK_PROBE_MIN_BYTES {
+                    let info = get_file_size_info(&entry.path());
+                    (info.disk_bytes, compressed || info.ntfs_compressed)
                 } else {
-                    size
+                    (size, false)
                 };
                 base.logical_bytes += size;
                 base.disk_bytes += disk;
-                base.cluster_waste_bytes += estimate_cluster_waste(size, disk, compressed);
+                base.cluster_waste_bytes += estimate_cluster_waste(size, disk, eff_compressed);
                 base.file_count += 1;
-                base.ntfs_compressed |= compressed;
+                base.ntfs_compressed |= eff_compressed;
             }
         }
     }
@@ -477,11 +479,12 @@ pub fn discover_workspace_targets(
                                             }
                                             let ename = e.file_name().to_string_lossy().into_owned();
                                             if gs.is_match(&ename) {
+                                                let proj_mtime = estimate_project_source_mtime(&dir);
                                                 artifact_hits.push(DiscoveredArtifactTarget {
                                                     rule: (*ar).clone(),
                                                     target_path: ep,
                                                     project_dir: dir.clone(),
-                                                    project_latest_mtime: shallow_mtime(&e.path()),
+                                                    project_latest_mtime: proj_mtime,
                                                 });
                                             }
                                         }
@@ -523,7 +526,7 @@ pub fn discover_workspace_targets(
 }
 
 /// 快速估算工程源码最新修改时间（只看项目顶层及 src/lib 目录浅层 mtime，避免遍历百万构建文件）
-fn estimate_project_source_mtime(project_dir: &Path) -> f64 {
+pub fn estimate_project_source_mtime(project_dir: &Path) -> f64 {
     let mut latest = shallow_mtime(project_dir);
     let probe_dirs = [
         project_dir.to_path_buf(),

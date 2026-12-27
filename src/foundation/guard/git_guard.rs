@@ -1,3 +1,4 @@
+use crate::foundation::platform_fs::decode_utf8_or_oem_output;
 use std::path::Path;
 use std::process::Command;
 
@@ -116,5 +117,5 @@ pub fn run_git_silent(cwd: &Path, args: &[&str]) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    Some(decode_utf8_or_oem_output(&out.stdout))
 }

@@ -1,4 +1,4 @@
-use crate::foundation::platform_fs::is_path_same_or_descendant;
+use crate::foundation::platform_fs::{decode_utf8_or_oem_output, is_path_same_or_descendant};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -175,5 +175,5 @@ pub fn run_docker_silent(args: &[&str]) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    Some(decode_utf8_or_oem_output(&out.stdout))
 }

@@ -179,40 +179,48 @@ pub fn input_tip(
 pub fn governance_action_guide(action: GovernanceAction) -> TooltipGuide {
     let (effect, usage) = match action {
         GovernanceAction::FastPurge => (
-            "多线程直接永久删除目标文件或目录，立即释放磁盘空间（不可撤销，不进回收站或暂存备份站）。",
-            "适用于零成本临时残片、重建成本低的缓存或确认不再需要的数据；勾选后点右下角「五维风控预检并执行」并在弹窗内勾选不可逆确认即可执行。",
+            "直接删除目标文件或目录，跳过回收站和暂存备份站，无法撤销。预计回收量仅供参考。",
+            "只选择确认不再需要的文件。执行前核对路径和例外，执行后查看失败项与实际净释放。",
         ),
         GovernanceAction::SameVolumeTrash => (
-            "通过同盘原子重命名 1 秒移入本盘 .diskwarden-trash 暂存区作为安全备份（零拷贝），并自动保留声明的交付物文件；默认保留 48 小时后悔期，期间暂不真正释放空间。",
-            "最稳妥的手动清理策略：移入后观察业务正常，再去「暂存备份站」点「永久销毁」腾出空间；若发现误删可点「1 秒撤销还原」。",
+            "将文件移入同盘 .diskwarden-trash，暂存量不计入净释放。默认保留 48 小时，实际到期时间以该条记录为准。",
+            "在销毁前可尝试还原。若原路径已有新文件或状态为 needs_recovery，请保留两份数据并对照详情处理。永久销毁不可撤销。",
         ),
         GovernanceAction::RetainLatestN => (
             "按修改时间排序，仅保留最新 N 个构建哈希或版本目录及受保护文件，自动删除更早的旧副本（不可撤销）。",
             "适用于多版本构建缓存（如 .dart_tool/flutter_build）；执行前可展开行详情确认「保留规则」与成员路径，再通过预检执行。",
         ),
         GovernanceAction::SafeQuarantine => (
-            "先将目标安全复制到其他大空间磁盘的隔离区并校验，再清理原盘文件，立刻释放原盘空间同时保留完整可还原副本。",
-            "先在底部「跨盘迁往/隔离」填入目标盘路径（留空则使用默认隔离目录），再勾选执行；后续可在「操作审计日志」一键还原或清空隔离副本。",
+            "先复制并校验隔离副本，再清理原路径。新副本仍占用磁盘，源盘腾出的空间和全机净释放可能不同。",
+            "确认隔离目录所在盘有足够空间，预检时核对目标路径。需要还原时先检查原路径是否已被占用。",
         ),
         GovernanceAction::RelocateJunction => (
-            "把数据整体迁移到另一块大空间磁盘，并在原路径创建 NTFS 目录联接 (Junction)，原程序无感知正常读写且系统盘空间立即释放（支持一键回迁）。",
+            "迁移数据后在原路径创建 NTFS 目录联接。核对目标盘占用和应用兼容性，源盘变化与全机净释放分开统计。",
             "务必先在底部「跨盘迁往/隔离」输入空间充足的目标盘根目录（如 E:\\DiskWarden-Storage），关闭占用该目录的程序后通过预检执行。",
         ),
         GovernanceAction::HardlinkDedup => (
-            "对同一分区内 BLAKE3 内容完全一致的重复大文件（如跨工具重复的模型权重）替换为 NTFS 硬链接，多处路径照常可用但底层仅占 1 份物理空间。",
-            "仅对同盘重复文件生效且无损数据；勾选后通过预检执行即可直接省出冗余体积。",
+            "将同一分区内内容相同的文件替换为硬链接。多个路径会指向同一个文件，原地写入可能同时影响其他路径。",
+            "仅对无需独立修改的副本使用。先核对保留路径，完成后查看实际净释放。",
         ),
         GovernanceAction::NtfsCompress => (
-            "为目录启用 Windows 原生 NTFS 透明压缩（compact /c），对日志、文本、JSON、代码等高冗余目录减小物理占用，所有程序透明读写且随时可无损解压。",
-            "适合不愿删除但占用较大的 AI 客户端目录（建议先在「会话归档与检索」页点击「增量同步归档」备份对话）；如需复原可在历史审计页点「一键撤销」。",
+            "调用 Windows 的 compact /c 压缩 NTFS 文件。实际效果取决于文件内容、卷格式和写入情况。",
+            "先关闭写入程序并保留重要数据副本。历史文件可另选 LZX 压缩，解压前请预留空间。",
+        ),
+        GovernanceAction::NtfsLzxCompress => (
+            "用 Windows WOF LZX 压缩较少改写的历史文件。跳过 WAL 和 SHM，实际净释放取决于文件内容和处理结果。",
+            "先关闭对应客户端并演练，核对跳过项。重写文件可能使占用回升，解压前请预留空间。",
         ),
         GovernanceAction::SqliteVacuum => (
-            "对体积膨胀的 SQLite 数据库执行原生 VACUUM 碎片整理并回收内部空闲页，不丢失任何数据记录。",
+            "使用 SQLite VACUUM 整理空闲页。执行期间需要临时空间，空闲页较少时回收量有限。",
             "执行前请先关闭正在访问该数据库的客户端，避免数据库文件锁冲突，再勾选并通过预检执行。",
         ),
+        GovernanceAction::CursorKvPruneRebuild => (
+            "重建 state.vscdb 会移除部分 cursorDiskKV 历史键。传统 IDE 可能无法打开旧聊天，Agent Window 也可能缺少这些会话。默认同盘保留原库，新旧库并存会增加占用。",
+            "先核对重要对话并退出 Cursor。可通过 --backup-dir 指定不会自动过期的外部备份。保留备份编号，恢复时若新库有后续写入，请保留两份并人工核对。",
+        ),
         GovernanceAction::VhdxCompactElevated => (
-            "自动执行 wsl --shutdown 并按需弹出一次 Windows UAC 提权，调用 Optimize-VHD / diskpart 紧缩 .vhdx 虚拟磁盘内部空洞，将空间真正归还给宿主机。",
-            "请先在 WSL 或 Docker 内删掉无用镜像/缓存，再勾选 .vhdx 项进入预检执行；紧缩期间 WSL 与 Docker 容器会短暂停止。",
+            "尝试关闭 WSL 并调用 Optimize-VHD 或 diskpart 紧缩虚拟盘，可能需要 UAC 提权。宿主机实际回收量以操作结果为准。",
+            "先保存工作并停止相关容器，确认 WSL 可中断。按需清理虚拟盘内数据后再预检，操作完成后检查服务状态。",
         ),
         GovernanceAction::GitWorktreePrune => (
             "对关联 Git 主仓执行 git worktree prune，清理物理目录已缺失但仍残留在 .git/worktrees 中的损坏元数据。",
@@ -230,19 +238,19 @@ pub fn governance_action_guide(action: GovernanceAction) -> TooltipGuide {
 pub fn ring_filter_guide(rk: RingKind, active: bool, summary: Option<&RingSummary>) -> TooltipGuide {
     let scope = match rk {
         RingKind::AgentState => {
-            "聚焦第一环（客户端状态）：涵盖 Cursor、Claude Code、Codex、Antigravity、OpenCode、WorkBuddy 等 AI 客户端的主目录、日志、缓存与僵尸工作区。"
+            "聚焦 C1（客户端状态）：涵盖 Cursor、Claude Code、Codex、Antigravity、OpenCode、WorkBuddy 等 AI 客户端的主目录、日志、缓存与僵尸工作区。"
         }
         RingKind::AgentSprawl => {
-            "聚焦第二环（Agent 沙盒/Worktree）：涵盖 AI 并行实验沙盒、Git Worktree 分支工作树与 Playwright 浏览器现场。"
+            "聚焦 C2（Agent 沙盒/Worktree）：涵盖 AI 并行实验沙盒、Git Worktree 分支工作树与 Playwright 浏览器现场；既支持整沙盒暂存/清理，也支持展开或一键仅清理沙盒内部构建缓存。"
         }
         RingKind::PatternAndCaches => {
-            "聚焦第三环（临时与构建缓存）：涵盖 %TEMP% 孤儿残片、工程构建哈希缓存（如 Flutter/Rust/Gradle）及包管理器全局缓存。"
+            "聚焦 C3（临时与构建缓存）：涵盖 %TEMP% 孤儿残片、工程构建缓存（Flutter/Rust/Gradle/Node/Python）、包管理器全局缓存，以及 Agent 沙盒/Worktree 内部检出的构建缓存（可单独清理缓存而不删沙盒）。"
         }
         RingKind::ModelHub => {
-            "聚焦第四环（本地大模型）：涵盖 Ollama、HuggingFace、LM Studio 等本地权重目录、下载残片、历史快照与重复权重去重项。"
+            "聚焦 C4（本地大模型）：涵盖 Ollama、HuggingFace、LM Studio 等本地权重目录、下载残片、历史快照与重复权重去重项。"
         }
         RingKind::ContainerVhdx => {
-            "聚焦第五环（容器与 VHDX）：涵盖 Docker 镜像/容器/数据卷/BuildKit 缓存及 WSL2 / Docker Desktop 的 .vhdx 虚拟磁盘。"
+            "聚焦 C5（容器与 VHDX）：涵盖 Docker 镜像/容器/数据卷/BuildKit 缓存及 WSL2 / Docker Desktop 的 .vhdx 虚拟磁盘。"
         }
     };
     let effect = if let Some(s) = summary {
@@ -274,21 +282,21 @@ pub fn tier_filter_guide(tf: TierFilter, active: bool, bytes_hint: Option<u64>) 
     let (title, base_effect) = match tf {
         TierFilter::All => (
             "全部恢复等级".to_string(),
-            "取消按恢复成本与活锁过滤，同时展示自动直清 (L0)、手动处理 (L2)、核心保护 (L3) 及所有活锁项。".to_string(),
+            "显示全部恢复等级，包括 L0 清理候选、L2 手动处理项、L3 保护项和存在阻断的项目。".to_string(),
         ),
         TierFilter::L0 => (
             match bytes_hint {
-                Some(b) => format!("自动直清 (L0) · 可省 {}", format_bytes(b)),
-                None => "自动直清 (L0 零恢复成本)".to_string(),
+                Some(b) => format!("L0 清理候选 · 预计回收 {}", format_bytes(b)),
+                None => "L0 清理候选".to_string(),
             },
-            "仅显示 L0 零恢复成本的纯孤儿垃圾（如临时残片、过期构建哈希），删除后可无痛自动重建，也是应用内守护唯一允许自动清理的级别。".to_string(),
+            "仅显示恢复成本较低的 L0 候选。新安装默认只监测，保存清理授权后守护才会对通过检查的候选执行永久删除。".to_string(),
         ),
         TierFilter::L2 => (
             match bytes_hint {
-                Some(b) => format!("手动处理 (L2) · 可省 {}", format_bytes(b)),
+                Some(b) => format!("手动处理 (L2) · 预计回收 {}", format_bytes(b)),
                 None => "手动处理 (L2 人工决策)".to_string(),
             },
-            "仅显示需人工确认的 L2 治理项（包缓存、沙盒、Worktree、旧模型快照、Docker/VHDX 等），应用内守护永不自动动刀，部分项建议先同盘暂存 48h 备份。".to_string(),
+            "显示需人工核对的 L2 项。守护不会直接清理这些项。手动暂存后请查看到期时间，已授权的守护可销毁到期暂存。".to_string(),
         ),
         TierFilter::L3 => (
             match bytes_hint {
@@ -299,7 +307,7 @@ pub fn tier_filter_guide(tf: TierFilter, active: bool, bytes_hint: Option<u64>) 
         ),
         TierFilter::LockedOnly => (
             "活锁 / 引用保护项".to_string(),
-            "仅显示命中五维路径风控锁的资产（活跃进程占用、Windows 句柄锁、僵尸孤儿进程、Docker 运行中挂载、跨脚本硬编码引用、.diskwardenkeep 或有效沙盒租约）。".to_string(),
+            "仅显示命中五维路径风控锁的资产（运行中宿主应用或活跃进程引用、Windows 句柄/内核共享锁、僵尸孤儿进程、Docker 运行中挂载、跨脚本硬编码引用、.diskwardenkeep 或有效沙盒租约）。".to_string(),
         ),
     };
 
@@ -310,7 +318,7 @@ pub fn tier_filter_guide(tf: TierFilter, active: bool, bytes_hint: Option<u64>) 
         (TierFilter::All, false) => "点击恢复显示全部恢复等级的治理项。".to_string(),
         (_, true) => "当前已启用该筛选；再次点击此按钮（或点「全部等级」）取消过滤。".to_string(),
         (TierFilter::L0, false) => {
-            "点击仅查看 L0 自动直清项，便于配合底部「一键选自动直清 (L0)」批量核验清理；再次点击取消。".to_string()
+            "点击仅查看 L0 清理候选，核对具体路径与预计回收量。再次点击取消。".to_string()
         }
         (TierFilter::LockedOnly, false) => {
             "点击集中排查被锁住的资产，展开行详情或点「步骤」可查看具体占用进程/容器及解锁方法；再次点击取消。".to_string()
@@ -325,19 +333,19 @@ pub fn tier_filter_guide(tf: TierFilter, active: bool, bytes_hint: Option<u64>) 
 pub fn tier_badge_button_guide(tier: RestoreCostTier, action: GovernanceAction) -> TooltipGuide {
     let (title, effect) = match tier {
         RestoreCostTier::L0 => (
-            "恢复等级：自动直清 (L0)",
-            "零恢复成本孤儿垃圾，删除后不影响业务且可自动重建，支持安全直删或由应用内守护静默清理。",
+            "恢复等级：L0 清理候选",
+            "L0 表示恢复成本较低。默认只监测，守护需要清理授权并通过检查后才能永久删除候选。",
         ),
         RestoreCostTier::L2 => {
             if action == GovernanceAction::SameVolumeTrash {
                 (
                     "恢复等级：手动处理 (建议先暂存备份)",
-                    "需人工确认的 L2 资产，自动守护永不自动清理；推荐先用「同盘暂存备份 (48h 可撤销)」观察无异常后再销毁。",
+                    "需人工确认的 L2 资产。暂存期间仍占用原盘空间，请在到期前核对并按需还原。",
                 )
             } else {
                 (
                     "恢复等级：手动处理 (L2)",
-                    "具备一定重建或重下载成本的资产，自动守护绝不自动动刀，请人工核对后再通过预检执行或按命令处理。",
+                    "具备一定重建或重新下载成本的资产，不参与守护的 L0 自动删除。请先核对再预检。",
                 )
             }
         }
@@ -384,23 +392,23 @@ pub fn active_tab_guide(tab: ActiveTab) -> TooltipGuide {
     match tab {
         ActiveTab::Rings => TooltipGuide::new(
             "五环磁盘治理",
-            "集中查看全盘五环可治理资产、物理占用与可回收空间、恢复成本等级、冷热活跃度及实时风控锁证据。",
+            "查看五环资产的占用、预计回收量、恢复成本和阻断原因。执行后请到操作审计日志核对实际结果。",
             "点击切换至此页；支持按分区水位、五环、等级与关键词筛选，勾选目标后点右下角「五维风控预检并执行」。",
         ),
         ActiveTab::AuditHistory => TooltipGuide::new(
             "操作审计日志",
-            "集中浏览每次自动守护、五环治理、暂存还原/销毁、一键撤销、配置变更与 MCP/CLI 的持久化操作记录，并支持展开每条受影响的具体路径明细与一键撤销可逆操作。",
+            "按操作查看路径、结果、预计回收、暂存和净释放。演练不计入净释放，旧记录可能缺少新统计字段。",
             "点击切换并从 operations.db 刷新最新流水；支持按分类筛选、关键词搜索与点击「查看详情」核对每一项改动。",
         ),
         ActiveTab::TrashBackup => TooltipGuide::new(
             "同盘暂存备份站",
-            "独立管理各分区 .diskwarden-trash 48h 同盘暂存备份条目，支持按分区与关键词查找、1 秒无损原路撤销还原、单条永久销毁或一键清理到期备份。",
-            "点击切换并刷新暂存备份列表；误暂存点「1 秒撤销还原」，确认无碍后点「永久销毁」腾出真实磁盘空间。",
+            "查看暂存条目和 Cursor 原库备份，核对路径、状态和到期时间。外部 Cursor 备份不随暂存期自动销毁。",
+            "在销毁前可尝试还原。若存在路径冲突或 needs_recovery 标记，请保留双方文件并检查详情。永久销毁不可撤销。",
         ),
         ActiveTab::GuardianRules => TooltipGuide::new(
             "守护策略 · 规则 · AI 协同",
-            "配置纯绿色应用内低水位自动守护（仅自动清 L0，关窗即停）、一键为本机 AI 工具安装 Skill / 配置 MCP，以及管理 rules.toml 清理规则。",
-            "点击切换并自动刷新本机 AI 工具检测状态；修改参数或规则后请点击对应卡片右上角的保存按钮生效。",
+            "配置低水位和定时守护，管理规则及 AI 工具。新安装默认只监测，授权后允许清理 L0 和销毁到期暂存。",
+            "修改后请保存并核对状态。旧配置保留显式授权，旧版沙盒示例需手动导入并核对路径。",
         ),
         ActiveTab::Archive => TooltipGuide::new(
             "会话归档与全文检索",

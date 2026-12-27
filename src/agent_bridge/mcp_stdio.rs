@@ -1,4 +1,7 @@
 use crate::config::DiskWardenConfig;
+use crate::domains::agent_sprawl::sandbox_caches::{
+    discover_sandbox_build_caches, sandbox_cache_stats,
+};
 use crate::domains::RingRegistry;
 use crate::foundation::audit_store::AuditStore;
 use crate::foundation::executor::{CleanupExecutor, ExecAuditContext, GovernanceExecRequest};
@@ -6,8 +9,15 @@ use crate::foundation::guard::ref_and_lease::{
     inspect_sandbox_lease, write_sandbox_lease, LeaseStatus,
 };
 use crate::foundation::guard::SafetyGuard;
-use crate::foundation::platform_fs::{format_bytes, list_disk_drives, normalize_path_key};
-use crate::foundation::scanner::scan_tree_aggregate;
+use crate::foundation::history_index::{build_report_from_history_probe, probe_history_targets};
+use crate::foundation::platform_fs::{
+    extract_drive_key, format_bytes, list_disk_drives, normalize_path_key,
+};
+use crate::foundation::rule_manager::{
+    list_rules_view, preview_rule, remove_rule, set_rule_enabled, upsert_rule, RuleCategory,
+    RuleUpsertInput,
+};
+use crate::foundation::scanner::{now_unix_secs, scan_tree_aggregate};
 use crate::foundation::types::{
     DriveWatermarkStatus, GovernanceAction, GovernanceNode, LockKind, RestoreCostTier, RingKind,
     SandboxLease, WatermarkLevel,
@@ -112,7 +122,7 @@ pub fn handle_jsonrpc_line(raw: &str, config: &DiskWardenConfig) -> Option<Value
                 "name": "diskwarden",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "DiskWarden MCP Server: 在创建临时实验/构建目录前请查询 disk_guardian_status，并通过 register_scratch_lease 申报 TTL，任务结束调用 reclaim_completed_scratch 安全回收。"
+            "instructions": "DiskWarden MCP Server: (1) 创建大体积临时实验/构建目录前调用 disk_guardian_status 查水位，并用 register_scratch_lease 登记 TTL，任务结束用 reclaim_completed_scratch 安全回收；(2) 如需给 DiskWarden 新增/调整/停用清理或保护规则，先用 list_cleanup_rules 查看现有规则，再用 preview_cleanup_rule 预览命中范围，最后调用 add_cleanup_rule / set_cleanup_rule_enabled / remove_cleanup_rule 写入 rules.toml。"
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": mcp_tool_definitions() })),
@@ -175,7 +185,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "reclaim_completed_scratch",
-            "description": "安全回收已完成的临时沙盒或构建目录（代替直接运行 rm -rf）。强制经过 DiskWarden SafetyGuard 五维风控校验（活锁/Docker/Git脏状态/.diskwardenkeep/系统路径拒止），默认毫秒级移入同盘 .diskwarden-trash 保留 48h 后悔期并审计落库。",
+            "description": "安全回收已完成的临时沙盒或构建目录（代替直接运行 rm -rf），也支持 caches_only=true 保留沙盒本身、仅清理其内部构建缓存。强制经过 DiskWarden SafetyGuard 五维风控校验（活锁/Docker/Git脏状态/.diskwardenkeep/系统路径拒止），默认同盘暂存并记录审计，保留期可配置。暂存不立即释放空间，演练不改动目标。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -184,7 +194,12 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "enum": ["same_volume_trash", "fast_purge"],
                         "default": "same_volume_trash",
-                        "description": "回收方式：默认 same_volume_trash（可 1 秒撤销）"
+                        "description": "回收方式：默认 same_volume_trash（可请求还原）"
+                    },
+                    "caches_only": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "是否仅清理该沙盒内部的构建/临时缓存（如 target/build/.dart_tool/flutter_build/node_modules/gradle caches），完整保留沙盒本身（源码/脚本/交付物）"
                     },
                     "force_expire_lease": {
                         "type": "boolean",
@@ -198,7 +213,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "inspect_reclaimable_bloat",
-            "description": "只读查询当前机器五环磁盘空间分布与自动直清 (L0) / 手动处理可回收摘要，辅助存储诊断。",
+            "description": "只读查询当前机器可回收磁盘空间摘要。默认采用 history_first 历史优先模式：优先直接探测历史已清理目录与已知热点（优先局部扫描），仅冷启动零历史或显式指定 mode=\"full\" 时才执行全盘五环扫描。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -208,12 +223,187 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                             "type": "string",
                             "enum": ["agent_state", "agent_sprawl", "pattern_and_caches", "model_hub", "container_vhdx"]
                         },
-                        "description": "可选：限定扫描的环列表；为空时扫描全部五环"
+                        "description": "可选：限定扫描的环列表；为空时覆盖全部环"
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["history_first", "history_only", "full"],
+                        "default": "history_first",
+                        "description": "扫描策略：history_first（默认，有历史记录时直接快扫历史目录免全盘扫）、history_only（严格仅查历史清理目录）、full（强制全盘五环探索扫描）"
+                    },
+                    "drive": {
+                        "type": "string",
+                        "description": "可选：聚焦或优先检查指定盘符（如 \"C:\" 或 \"D:\"）"
                     }
                 }
             }
         }),
+        json!({
+            "name": "list_cleanup_rules",
+            "description": "查询 DiskWarden 当前生效的全部规则（rules.toml），包括 custom / temp / retain / workspace_artifact / sandbox_root / extra_workspace_root / protected_glob 7 大类以及内置规则 ID 清单。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": ["all", "custom", "temp", "retain", "workspace_artifact", "sandbox_root", "extra_workspace_root", "protected_glob"],
+                        "default": "all",
+                        "description": "按规则类别过滤，默认 all"
+                    },
+                    "enabled_only": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "仅返回当前已启用的规则"
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "preview_cleanup_rule",
+            "description": "在不修改 rules.toml 且不删除任何文件的前提下，校验一条新规则的安全性（系统路径拒止、过宽通配符校验、白名单冲突检测）并只读试扫其当前命中的磁盘项与预计可回收体积。推荐在正式调用 add_cleanup_rule 前先调用预览。",
+            "inputSchema": rule_upsert_input_schema(false)
+        }),
+        json!({
+            "name": "add_cleanup_rule",
+            "description": "向 DiskWarden (rules.toml) 新增或更新一条清理/裁剪/沙盒/工程根/永久保护白名单规则，立即经由安全风控校验、原子落盘并记录到 operations.db 审计库（运行中的 DiskWarden GUI 会自动同步新规则）。默认采用安全的 L2 手动处理+同盘暂存备份策略，仅当明确确认零恢复成本且提供冷却时间与具体 glob 时才应设为 L0 自动直清。",
+            "inputSchema": rule_upsert_input_schema(true)
+        }),
+        json!({
+            "name": "set_cleanup_rule_enabled",
+            "description": "启用或停用 DiskWarden 中任意规则（支持内置规则与自定义/Agent 规则），写入 rules.toml 并记录审计日志。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "规则 ID（可先通过 list_cleanup_rules 查询）" },
+                    "enabled": { "type": "boolean", "description": "true 启用 / false 停用" },
+                    "category": {
+                        "type": "string",
+                        "enum": ["custom", "temp", "retain", "workspace_artifact", "sandbox_root"],
+                        "description": "可选：限定规则所属类别"
+                    },
+                    "owner_agent": {
+                        "type": "string",
+                        "description": "调用方 Agent 标识，如 codex / antigravity / opencode / claude_code / cursor"
+                    }
+                },
+                "required": ["id", "enabled"]
+            }
+        }),
+        json!({
+            "name": "remove_cleanup_rule",
+            "description": "从 DiskWarden (rules.toml) 中移除一条规则（按 id，或对 extra_workspace_root/protected_glob 按原路径/模式值移除）。内置规则默认受保护禁止删除（推荐用 set_cleanup_rule_enabled 停用；除非显式传 allow_builtin=true）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "待删除的规则 ID（对 extra_workspace_root / protected_glob 为路径或通配模式值）" },
+                    "category": {
+                        "type": "string",
+                        "enum": ["custom", "temp", "retain", "workspace_artifact", "sandbox_root", "extra_workspace_root", "protected_glob"],
+                        "description": "可选：限定规则所属类别"
+                    },
+                    "allow_builtin": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "是否允许删除内置规则（默认 false）"
+                    },
+                    "owner_agent": {
+                        "type": "string",
+                        "description": "调用方 Agent 标识，如 codex / antigravity / opencode"
+                    }
+                },
+                "required": ["id"]
+            }
+        }),
     ]
+}
+
+fn rule_upsert_input_schema(include_write_flags: bool) -> Value {
+    let mut props = json!({
+        "category": {
+            "type": "string",
+            "enum": ["custom", "temp", "retain", "workspace_artifact", "sandbox_root", "extra_workspace_root", "protected_glob"],
+            "description": "规则类别：custom(自定义目录/Glob)、temp(%TEMP%孤儿模式)、retain(工程内保留最新N项)、workspace_artifact(工程产物/Kondo)、sandbox_root(C2 沙盒目录)、extra_workspace_root(额外工程扫描根)、protected_glob(L3永久保护白名单)"
+        },
+        "id": { "type": "string", "description": "可选唯一规则 ID（仅 ASCII 字母/数字/_/-，留空自动生成）" },
+        "name": { "type": "string", "description": "规则易读名称（custom/temp/retain/workspace_artifact/sandbox_root 必填）" },
+        "enabled": { "type": "boolean", "default": true, "description": "是否默认启用" },
+        "description": { "type": "string", "description": "规则用途说明" },
+        "owner_agent": { "type": "string", "description": "添加该规则的 AI Agent 标识，如 codex / antigravity / opencode / claude_code / cursor / workbuddy" },
+        "root_dir": { "type": "string", "description": "[custom] 目标绝对目录路径（支持 %LOCALAPPDATA% / ~ 展开，禁止系统目录或盘符根）" },
+        "path": { "type": "string", "description": "[sandbox_root / extra_workspace_root / custom别名] 目标绝对目录路径" },
+        "globs": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "[custom / temp] 文件或子目录匹配 Glob 列表，如 [\"*.log\", \"mytool-tmp-*\"]"
+        },
+        "min_age_hours": { "type": "integer", "minimum": 0, "maximum": 8760, "description": "冷却保护小时数（L0 规则强制 >= 1；custom 默认 24，temp 默认 4，retain 默认 12，kondo 默认 336）" },
+        "keep_latest_n": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "[custom / retain / temp] 保留最新 N 项（必须 >= 1）" },
+        "restore_cost": {
+            "type": "string",
+            "enum": ["L0", "L2", "L3"],
+            "default": "L2",
+            "description": "恢复成本等级：默认 L2（手动处理+建议48h同盘暂存备份）；L0 仅用于已冷却且无任何运行中进程/句柄引用的零恢复成本孤儿垃圾（允许守护自动清理）"
+        },
+        "action": {
+            "type": "string",
+            "enum": ["same_volume_trash", "fast_purge", "retain_latest_n", "manual_only"],
+            "description": "推荐动作（留空按等级与类型自动选择安全默认值）"
+        },
+        "lock_hints": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "[temp / custom] 关联可能占用该临时或缓存目录的进程名提示，如 [\"node.exe\", \"python.exe\"]"
+        },
+        "target_rel_suffix": { "type": "string", "description": "[retain] 工程内目标相对子目录，如 \".dart_tool/flutter_build\" 或 \".cache/builds\"" },
+        "hash_dirs_only": { "type": "boolean", "default": false, "description": "[retain / custom] 是否仅裁剪 32 位十六进制哈希目录" },
+        "keep_file_globs": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "[retain / custom] 原地保留的文件名或相对规则根目录的路径 Glob，如 dist/*.zip"
+        },
+        "kind": {
+            "type": "string",
+            "enum": ["subdir_pattern", "rel_path", "kondo_build_dir"],
+            "description": "[workspace_artifact] 工程产物规则子类型"
+        },
+        "parent_dir": { "type": "string", "description": "[workspace_artifact:subdir_pattern] 工程内父目录相对路径，如 \".dart_tool\"" },
+        "entry_globs": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "[workspace_artifact:subdir_pattern] 父目录下匹配的子项 Glob 列表"
+        },
+        "rel_path": { "type": "string", "description": "[workspace_artifact:rel_path / kondo_build_dir] 工程内相对路径，如 \"build/test_cache\" 或 \"target\"" },
+        "marker_files": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "[workspace_artifact] 工程特征标志文件列表，如 [\"Cargo.toml\"]（kondo_build_dir 必填）"
+        },
+        "entry_glob": { "type": "string", "description": "[sandbox_root] 可选：仅匹配该目录下符合通配符的一级子目录，如 \"rm-p0-*\"" },
+        "bucket_depth": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1, "description": "[sandbox_root] 沙盒分桶深度（1 或 2）" },
+        "value": { "type": "string", "description": "[extra_workspace_root / protected_glob] 目录路径或保护通配模式" },
+        "pattern": { "type": "string", "description": "[protected_glob] 永久保护白名单 Glob 模式，如 \"*MyDataset*\" 或 \"*.safetensors\"" }
+    });
+    if include_write_flags {
+        if let Some(obj) = props.as_object_mut() {
+            obj.insert(
+                "overwrite".into(),
+                json!({ "type": "boolean", "default": false, "description": "若同 ID 规则已存在，是否覆盖更新（默认 false）" }),
+            );
+            obj.insert(
+                "dry_run".into(),
+                json!({ "type": "boolean", "default": false, "description": "设为 true 时仅校验并预览命中结果，不写入 rules.toml" }),
+            );
+            obj.insert(
+                "include_preview".into(),
+                json!({ "type": "boolean", "description": "可选：保存后是否顺带返回即时试扫命中摘要（对 custom/temp/sandbox_root 默认 true）" }),
+            );
+        }
+    }
+    json!({
+        "type": "object",
+        "properties": props,
+        "required": ["category"]
+    })
 }
 
 fn dispatch_tool_call(name: &str, args: &Value, config: &DiskWardenConfig) -> Value {
@@ -222,6 +412,11 @@ fn dispatch_tool_call(name: &str, args: &Value, config: &DiskWardenConfig) -> Va
         "register_scratch_lease" => tool_register_scratch_lease(args, config),
         "reclaim_completed_scratch" => tool_reclaim_completed_scratch(args, config),
         "inspect_reclaimable_bloat" => tool_inspect_reclaimable_bloat(args, config),
+        "list_cleanup_rules" => tool_list_cleanup_rules(args, config),
+        "preview_cleanup_rule" => tool_preview_cleanup_rule(args, config),
+        "add_cleanup_rule" => tool_add_cleanup_rule(args, config),
+        "set_cleanup_rule_enabled" => tool_set_cleanup_rule_enabled(args, config),
+        "remove_cleanup_rule" => tool_remove_cleanup_rule(args, config),
         other => mcp_error(format!("未知工具: {other}")),
     }
 }
@@ -245,21 +440,50 @@ fn tool_disk_guardian_status(config: &DiskWardenConfig) -> Value {
 
     let any_critical = drives.iter().any(|d| d.level == WatermarkLevel::Critical);
     let audit = AuditStore::new(config.history_db_path());
-    let staged_trash_count = audit.list_trash_entries(true, 500).len();
+    if let Err(e) = crate::foundation::executor::same_vol_trash::reconcile_interrupted_trash(&audit) {
+        return mcp_error(format!("暂存核对失败，无法确认待决统计：{e}"));
+    }
+    let rules = config.load_rules();
+    audit.ensure_history_backfilled(&rules);
+    let staged_trash_count = audit.count_staged_trash().0;
+    let (pending_trash_count, pending_trash_bytes) = audit.count_pending_trash();
     let total_guardian_freed = audit.total_guardian_freed_bytes();
+    let hist_summary = audit.history_target_summary(5);
+    let top_hotspots: Vec<Value> = hist_summary
+        .top_targets
+        .iter()
+        .map(|h| {
+            json!({
+                "drive": h.drive,
+                "ring": h.ring,
+                "tier": h.tier,
+                "name": h.name,
+                "path": h.path,
+                "clean_count": h.clean_count,
+                "total_freed_bytes": h.total_freed_bytes,
+                "total_freed_human": format_bytes(h.total_freed_bytes),
+            })
+        })
+        .collect();
 
     let payload = json!({
         "status": if any_critical { "critical" } else { "healthy" },
         "recommended_scratch_drive": recommended,
         "guidance": if any_critical {
-            format!("检测到低水位分区告警！请勿向低水位分区写入大体积构建/沙盒，优先使用 {}。", recommended)
+            format!("检测到低水位分区告警！请勿向低水位分区写入大体积构建/沙盒，优先使用 {}；腾空间请优先清理历史清理热点目录（免全盘扫）。", recommended)
         } else {
             format!("磁盘水位正常，建议临时构建/实验沙盒优先写入 {} 并调用 register_scratch_lease 登记 TTL。", recommended)
         },
         "drives": drives,
         "staged_trash_count": staged_trash_count,
+        "pending_trash_count": pending_trash_count,
+        "pending_trash_bytes": pending_trash_bytes,
         "guardian_total_freed_bytes": total_guardian_freed,
         "guardian_total_freed_human": format_bytes(total_guardian_freed),
+        "cleanup_history_hotspots_count": hist_summary.total_targets,
+        "cleanup_history_cleaned_count": hist_summary.cleaned_targets,
+        "cleanup_history_cumulative_freed_human": crate::platform_fs::format_bytes_signed(hist_summary.cumulative_freed_bytes),
+        "top_history_hotspots": top_hotspots,
     });
     mcp_ok(&payload)
 }
@@ -269,6 +493,9 @@ fn tool_register_scratch_lease(args: &Value, config: &DiskWardenConfig) -> Value
         return mcp_error("缺少必填参数 path".into());
     };
     let target = Path::new(path_str);
+    if !target.is_absolute() || !target.is_dir() {
+        return mcp_error("请指定现有沙盒目录的绝对路径".into());
+    }
     if is_forbidden_system_path(target) {
         return mcp_error(format!(
             "安全拒止：禁止在系统关键路径或盘符根目录登记沙盒租约 ({})",
@@ -298,15 +525,13 @@ fn tool_register_scratch_lease(args: &Value, config: &DiskWardenConfig) -> Value
         .and_then(|v| v.as_str())
         .unwrap_or("same_volume_trash")
         .to_string();
-    let keep_globs: Vec<String> = args
-        .get("keep_deliverables")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    let keep_globs: Vec<String> = match args.get("keep_deliverables") {
+        Some(value) => match serde_json::from_value(value.clone()) {
+            Ok(globs) => globs,
+            Err(_) => return mcp_error("keep_deliverables 必须是字符串数组".into()),
+        },
+        None => Vec::new(),
+    };
 
     let now = Utc::now();
     let lease = SandboxLease {
@@ -364,8 +589,16 @@ fn tool_reclaim_completed_scratch(args: &Value, config: &DiskWardenConfig) -> Va
         return mcp_error("缺少必填参数 path".into());
     };
     let target = Path::new(path_str);
-    if !target.exists() {
-        return mcp_error(format!("目标路径不存在: {}", target.display()));
+    if !target.is_absolute() || !target.is_dir() {
+        return mcp_error("请指定现有沙盒目录的绝对路径".into());
+    }
+    for key in ["dry_run", "caches_only", "force_expire_lease"] {
+        if args.get(key).is_some_and(|v| !v.is_boolean()) {
+            return mcp_error(format!("{key} 必须是布尔值"));
+        }
+    }
+    if args.get("mode").is_some_and(|v| !matches!(v.as_str(), Some("fast_purge" | "same_volume_trash"))) {
+        return mcp_error("mode 应为 fast_purge 或 same_volume_trash".into());
     }
     if is_forbidden_system_path(target) {
         return mcp_error(format!(
@@ -391,10 +624,80 @@ fn tool_reclaim_completed_scratch(args: &Value, config: &DiskWardenConfig) -> Va
         .get("dry_run")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let caches_only = args
+        .get("caches_only")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
-    let rules = config.load_rules();
-    let gcfg = config.load_guardian_config();
+    use crate::foundation::executor::lease_policy::prepare_mcp;
+    let rules = match config.load_rules_strict() {
+        Ok(value) => value,
+        Err(e) => return mcp_error(e),
+    };
+    let gcfg = match config.load_guardian_config_strict() {
+        Ok(value) => value,
+        Err(e) => return mcp_error(e),
+    };
     let guard = SafetyGuard::capture(&rules, true);
+
+    if caches_only {
+        if let Err(e) = crate::foundation::executor::lease_policy::validate_mcp_directory(target, force_expire_lease) {
+            return mcp_error(e);
+        }
+        let node_name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| target.display().to_string());
+        let caches = discover_sandbox_build_caches(
+            target,
+            &node_name,
+            false,
+            &rules,
+            &guard,
+            now_unix_secs(),
+            0,
+        );
+        // 受保护项必须进入同一份报告，不能过滤后把混合结果误报为全部成功。
+        let reqs: Vec<GovernanceExecRequest> = caches.into_iter().map(|mut node| {
+            let blocked = if let Some(ev) = node.lock_evidence.iter().find(|e| e.is_hard_blocker) {
+                Some(format!("{} ({})", ev.summary, ev.detail))
+            } else if node.recommended_action == GovernanceAction::ManualOnly || node.reclaimable_bytes == 0 {
+                Some("当前无可安全回收的缓存，已跳过".to_string())
+            } else {
+                prepare_mcp(&mut node, target, force_expire_lease).err()
+            };
+            let selected = if let Some(reason) = blocked {
+                node.metadata.insert("mcp_skip_reason".into(), reason);
+                GovernanceAction::ManualOnly
+            } else if node.recommended_action == GovernanceAction::RetainLatestN {
+                GovernanceAction::RetainLatestN
+            } else {
+                action
+            };
+            GovernanceExecRequest { node, action: selected, destination: None }
+        }).collect();
+        let cache_count = reqs.len();
+        let executor = CleanupExecutor::new(config.clone(), gcfg);
+        let report = executor.execute_batch_with_context(
+            &reqs,
+            Some(&guard),
+            dry_run,
+            ExecAuditContext {
+                source: "mcp".into(),
+                trigger_reason: "mcp:reclaim_completed_scratch:caches_only".into(),
+                title: format!(
+                    "MCP 仅清沙盒构建缓存 · {} ({cache_count} 项){}",
+                    node_name,
+                    if dry_run { " (演练)" } else { "" }
+                ),
+                summary: None,
+                guardian_run_id: None,
+                related_operation_id: None,
+                save_to_audit: true,
+            },
+        );
+        return reclaim_response(report, true, cache_count);
+    }
 
     // 强制全维度风控校验（含进程/句柄/Docker/Git脏状态/.diskwardenkeep/白名单）
     let (mut evidence, lease_keep, _) = guard.inspect_path(target, true, true);
@@ -448,7 +751,7 @@ fn tool_reclaim_completed_scratch(args: &Value, config: &DiskWardenConfig) -> Va
             affected_paths: affected,
             ..Default::default()
         };
-        let _ = audit.record_event(
+        let blocked = audit.record_event(
             "mcp",
             "mcp:reclaim_completed_scratch",
             "MCP 安全回收被风控阻断",
@@ -462,6 +765,10 @@ fn tool_reclaim_completed_scratch(args: &Value, config: &DiskWardenConfig) -> Va
         return mcp_error(
             serde_json::to_string_pretty(&json!({
                 "blocked": true,
+                "reclaimed": false,
+                "status": "blocked",
+                "operation_id": blocked.operation_id,
+                "audit_error": blocked.audit_error,
                 "reason": "SafetyGuard 检测到硬性保护锁，已阻止回收",
                 "blockers": hard_blockers,
             }))
@@ -474,7 +781,7 @@ fn tool_reclaim_completed_scratch(args: &Value, config: &DiskWardenConfig) -> Va
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| target.display().to_string());
-    let node = GovernanceNode {
+    let mut node = GovernanceNode {
         id: format!("mcp:reclaim:{}", target.display()),
         ring: RingKind::AgentSprawl,
         provider_id: "mcp_reclaim".into(),
@@ -505,15 +812,17 @@ fn tool_reclaim_completed_scratch(args: &Value, config: &DiskWardenConfig) -> Va
         metadata: HashMap::new(),
     };
 
+    if let Err(e) = prepare_mcp(&mut node, target, force_expire_lease) {
+        return mcp_error(e);
+    }
     let executor = CleanupExecutor::new(config.clone(), gcfg);
-    // 已完成前置校验（并处理了 force_expire_lease），传入 None 避免 ActiveLease 二次阻断，但其他硬锁均已拦截
     let report = executor.execute_batch_with_context(
         &[GovernanceExecRequest {
             node,
             action,
             destination: None,
         }],
-        None,
+        Some(&guard),
         dry_run,
         ExecAuditContext {
             source: "mcp".into(),
@@ -529,11 +838,38 @@ fn tool_reclaim_completed_scratch(args: &Value, config: &DiskWardenConfig) -> Va
             save_to_audit: true,
         },
     );
-    mcp_ok(&json!({
-        "reclaimed": true,
-        "dry_run": dry_run,
+    reclaim_response(report, false, 0)
+}
+
+fn reclaim_response(report: crate::models::DiffReport, caches_only: bool, cache_count: usize) -> Value {
+    let needs_recovery = report.items.iter().flat_map(|i| &i.affected_paths)
+        .any(|p| matches!(p.outcome.as_str(), "staged_pending" | "restored_pending" | "needs_recovery"));
+    let changed = !report.dry_run && report.items.iter()
+        .any(|i| matches!(i.status.as_str(), "success" | "partial"));
+    let error = report.audit_error.is_some() || report.items.iter()
+        .any(|i| matches!(i.status.as_str(), "failed" | "partial" | "blocked"));
+    let skipped = report.items.iter().filter(|i| i.status == "skipped").count();
+    let status = if error || (changed && skipped > 0) {
+        if changed { "partial" } else { "failed" }
+    } else if report.dry_run {
+        "dry_run"
+    } else if changed {
+        "success"
+    } else {
+        "skipped"
+    };
+    let mut result = mcp_ok(&json!({
+        "status": status,
+        "operation_id": report.operation_id,
+        "reclaimed": changed,
+        "needs_recovery": needs_recovery,
+        "caches_only": caches_only,
+        "cache_count": cache_count,
+        "dry_run": report.dry_run,
         "report": report,
-    }))
+    }));
+    result["isError"] = json!(error || status == "partial" || (skipped > 0 && !changed));
+    result
 }
 
 fn tool_inspect_reclaimable_bloat(args: &Value, config: &DiskWardenConfig) -> Value {
@@ -544,16 +880,65 @@ fn tool_inspect_reclaimable_bloat(args: &Value, config: &DiskWardenConfig) -> Va
             .filter_map(|x| x.as_str().and_then(RingKind::from_code))
             .collect()
     });
-    let registry = RingRegistry::default_all(false);
-    let report = registry.scan_rings(config, &rules, &gcfg, filter.as_deref(), false);
+    let mode = args
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("history_first");
+    let drive_filter = args
+        .get("drive")
+        .and_then(|v| v.as_str())
+        .and_then(extract_drive_key);
+
+    let report = if mode == "full" {
+        let registry = RingRegistry::default_all(false);
+        registry.scan_rings(config, &rules, &gcfg, filter.as_deref(), false)
+    } else {
+        let audit = AuditStore::new(config.history_db_path());
+        audit.ensure_history_backfilled(&rules);
+        let mut pref_drives: Vec<String> = drive_filter.clone().into_iter().collect();
+        for d in list_disk_drives() {
+            let st = DriveWatermarkStatus::from_drive(&d, gcfg.warning_free_gb, gcfg.critical_free_gb);
+            if st.level == WatermarkLevel::Critical {
+                if let Some(dk) = extract_drive_key(&st.drive) {
+                    if !pref_drives.contains(&dk) {
+                        pref_drives.push(dk);
+                    }
+                }
+            }
+        }
+        let mut targets =
+            audit.list_history_targets_prioritized(&pref_drives, filter.as_deref(), false, 200);
+        if let Some(dk) = &drive_filter {
+            targets.retain(|t| t.drive == *dk);
+        }
+        if mode == "history_only" || !targets.is_empty() {
+            let guard = SafetyGuard::capture(&rules, false);
+            let probe = probe_history_targets(&targets, &rules, &guard, Some(&audit));
+            build_report_from_history_probe(&probe, &gcfg, mode)
+        } else {
+            let registry = RingRegistry::default_all(false);
+            registry.scan_rings(config, &rules, &gcfg, filter.as_deref(), false)
+        }
+    };
 
     // 返回紧凑高信噪比摘要（避免把数千子节点灌爆 Agent 上下文）
     let top_reclaimable: Vec<Value> = report
         .nodes
         .iter()
         .filter(|n| n.reclaimable_bytes > 0)
+        .filter(|n| {
+            drive_filter
+                .as_deref()
+                .map(|df| extract_drive_key(&n.path).as_deref() == Some(df))
+                .unwrap_or(true)
+        })
         .take(20)
         .map(|n| {
+            let (sb_cache_cnt, _, sb_cache_rec, _) = if n.ring == RingKind::AgentSprawl {
+                sandbox_cache_stats(n)
+            } else {
+                (0, 0, 0, 0)
+            };
             json!({
                 "ring": n.ring.code(),
                 "name": n.name,
@@ -563,6 +948,9 @@ fn tool_inspect_reclaimable_bloat(args: &Value, config: &DiskWardenConfig) -> Va
                 "disk_bytes": n.disk_bytes,
                 "reclaimable_bytes": n.reclaimable_bytes,
                 "reclaimable_human": format_bytes(n.reclaimable_bytes),
+                "sandbox_cache_count": sb_cache_cnt,
+                "sandbox_cache_reclaimable_bytes": sb_cache_rec,
+                "sandbox_cache_reclaimable_human": format_bytes(sb_cache_rec),
                 "locked": n.has_hard_blocker(),
             })
         })
@@ -571,6 +959,9 @@ fn tool_inspect_reclaimable_bloat(args: &Value, config: &DiskWardenConfig) -> Va
     mcp_ok(&json!({
         "scanned_at": report.scanned_at,
         "duration_seconds": report.duration_seconds,
+        "scan_mode": report.scan_mode,
+        "full_scan_skipped": report.full_scan_skipped,
+        "history_targets_probed": report.history_targets_probed,
         "drives": report.drives,
         "ring_summaries": report.ring_summaries,
         "totals": {
@@ -583,6 +974,98 @@ fn tool_inspect_reclaimable_bloat(args: &Value, config: &DiskWardenConfig) -> Va
         },
         "top_reclaimable": top_reclaimable,
     }))
+}
+
+fn tool_list_cleanup_rules(args: &Value, config: &DiskWardenConfig) -> Value {
+    let category = args.get("category").and_then(|v| v.as_str());
+    let enabled_only = args
+        .get("enabled_only")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    match list_rules_view(config, category, enabled_only) {
+        Ok(view) => mcp_ok(&serde_json::to_value(view).unwrap_or_else(|_| json!({}))),
+        Err(e) => mcp_error(e),
+    }
+}
+
+fn tool_preview_cleanup_rule(args: &Value, config: &DiskWardenConfig) -> Value {
+    let input: RuleUpsertInput = match serde_json::from_value(args.clone()) {
+        Ok(v) => v,
+        Err(e) => return mcp_error(format!("规则参数解析失败: {e}")),
+    };
+    match preview_rule(config, &input, None, None) {
+        Ok(res) => mcp_ok(&serde_json::to_value(res).unwrap_or_else(|_| json!({}))),
+        Err(e) => mcp_error(e),
+    }
+}
+
+fn tool_add_cleanup_rule(args: &Value, config: &DiskWardenConfig) -> Value {
+    let mut input: RuleUpsertInput = match serde_json::from_value(args.clone()) {
+        Ok(v) => v,
+        Err(e) => return mcp_error(format!("规则参数解析失败: {e}")),
+    };
+    if input.owner_agent.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        input.owner_agent = Some("mcp_agent".into());
+    }
+    let default_preview = matches!(
+        RuleCategory::from_str_loose(&input.category),
+        Some(
+            RuleCategory::Custom
+                | RuleCategory::Temp
+                | RuleCategory::SandboxRoot
+                | RuleCategory::ProtectedGlob
+        )
+    );
+    let include_preview = args
+        .get("include_preview")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(default_preview);
+
+    match upsert_rule(config, &input, "mcp", include_preview) {
+        Ok(res) => mcp_ok(&serde_json::to_value(res).unwrap_or_else(|_| json!({}))),
+        Err(e) => mcp_error(e),
+    }
+}
+
+fn tool_set_cleanup_rule_enabled(args: &Value, config: &DiskWardenConfig) -> Value {
+    let Some(id) = args
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return mcp_error("缺少必填参数 id".into());
+    };
+    let Some(enabled) = args.get("enabled").and_then(|v| v.as_bool()) else {
+        return mcp_error("缺少必填布尔参数 enabled".into());
+    };
+    let category = args.get("category").and_then(|v| v.as_str());
+    let owner = args.get("owner_agent").and_then(|v| v.as_str());
+    match set_rule_enabled(config, id, category, enabled, owner, "mcp") {
+        Ok(res) => mcp_ok(&serde_json::to_value(res).unwrap_or_else(|_| json!({}))),
+        Err(e) => mcp_error(e),
+    }
+}
+
+fn tool_remove_cleanup_rule(args: &Value, config: &DiskWardenConfig) -> Value {
+    let Some(id) = args
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return mcp_error("缺少必填参数 id".into());
+    };
+    let category = args.get("category").and_then(|v| v.as_str());
+    let allow_builtin = args
+        .get("allow_builtin")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let owner = args.get("owner_agent").and_then(|v| v.as_str());
+    match remove_rule(config, id, category, allow_builtin, owner, "mcp") {
+        Ok(res) => mcp_ok(&serde_json::to_value(res).unwrap_or_else(|_| json!({}))),
+        Err(e) => mcp_error(e),
+    }
 }
 
 fn mcp_ok(val: &Value) -> Value {
@@ -653,4 +1136,44 @@ pub fn is_forbidden_system_path(target: &Path) -> bool {
 /// 辅助函数：构造 `.diskwarden.toml` 路径
 pub fn lease_file_path(dir: &Path) -> PathBuf {
     dir.join(".diskwarden.toml")
+}
+
+#[cfg(test)]
+mod reclaim_response_tests {
+    use super::reclaim_response;
+    use crate::models::{DiffItem, DiffReport};
+    use serde_json::Value;
+
+    #[test]
+    fn reclaim_response_distinguishes_changes_from_errors() {
+        // 子项结果、演练、审计失败 → status、reclaimed、isError。
+        for (items, dry_run, audit_failed, status, reclaimed, is_error) in [
+            (&["success"][..], false, false, "success", true, false),
+            (&["dry_run"], true, false, "dry_run", false, false),
+            (&["success", "failed"], false, false, "partial", true, true),
+            (&["success", "skipped"], false, false, "partial", true, true),
+            (&["partial"], false, false, "partial", true, true),
+            (&["skipped"], false, false, "skipped", false, true),
+            (&[], false, false, "skipped", false, false),
+            (&["failed"], false, false, "failed", false, true),
+            (&["blocked"], false, false, "failed", false, true),
+            (&["success"], false, true, "partial", true, true),
+            (&["dry_run"], true, true, "failed", false, true),
+        ] {
+            let report = DiffReport {
+                dry_run,
+                audit_error: audit_failed.then(|| "模拟审计写入失败".to_owned()),
+                items: items.iter().map(|&status| DiffItem {
+                    status: status.to_owned(),
+                    ..Default::default()
+                }).collect(),
+                ..Default::default()
+            };
+            let rpc = reclaim_response(report, true, items.len());
+            let body: Value = serde_json::from_str(rpc["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(body["status"], status, "{rpc}");
+            assert_eq!(body["reclaimed"], reclaimed, "{rpc}");
+            assert_eq!(rpc["isError"], is_error, "{rpc}");
+        }
+    }
 }

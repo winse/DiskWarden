@@ -1,13 +1,16 @@
 use crate::agent_bridge::skill_exporter::{
-    install_skills, list_skill_targets, render_mcp_json_snippet,
+    install_skills, list_skill_targets, render_codex_mcp_toml_snippet, render_mcp_json_snippet,
+    render_opencode_mcp_snippet,
 };
 use crate::foundation::audit_store::{AuditStore, GuardianRunRecord};
 use crate::foundation::executor::vhdx_compact::{enable_wsl_sparse_vhd, is_wsl_sparse_vhd_enabled};
+use crate::foundation::guardian::GuardianScanMode;
 use crate::foundation::platform_fs::{format_bytes, format_rfc3339_local};
-use crate::foundation::types::CustomRuleSpec;
+use crate::foundation::types::{CustomRuleSpec, RulesConfig};
 use crate::gui::theme_icons::*;
 use crate::gui::tooltips::*;
-use crate::gui::{DiskWardenApp, HistoryCategoryFilter};
+use crate::gui::{ActiveTab, DiskWardenApp, HistoryCategoryFilter};
+use chrono::Utc;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke,
 };
@@ -17,8 +20,10 @@ impl DiskWardenApp {
     pub fn render_guardian_rules_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut run_guardian_dry = false;
         let mut run_guardian_live = false;
+        let mut run_guardian_full = false;
         let mut save_guardian = false;
         let mut save_rules = false;
+        let mut reload_rules = false;
         let mut export_rules = false;
         let mut install_skills_only = false;
         let mut install_skills_mcp = false;
@@ -52,14 +57,29 @@ impl DiskWardenApp {
                             ACCENT_EMERALD_TEXT,
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             if btn_tip_disabled(
                                 ui.add_enabled(
                                     self.busy_label.is_none(),
-                                    styled_btn("立即守护巡检", ACCENT_BLUE, ACCENT_BLUE_TEXT, Color32::WHITE),
+                                    styled_btn("全量L0探索", BG_CONTROL, BORDER_CONTROL, TEXT_PRIMARY),
                                 ),
-                                "立即执行应用内守护巡检",
-                                "立刻扫描并自动直清符合条件的 L0 零成本孤儿垃圾，同时销毁已过期的同盘暂存备份；严格遵守三级自治契约，绝不自动碰手动项 (L2)、核心保护项 (L3) 或杀任何进程。",
-                                "点击后在后台执行并更新下方审计日志与五环列表；首次使用或刚调完规则，建议先点左侧「演练一次 (Dry-Run)」。",
+                                "强制执行轻量 L0 全量探索守护",
+                                "绕过历史优先短路，主动探索全部 L0 规则源（%TEMP%、工程保留最新 N 项、模型下载残片与 AI 客户端闲置缓存，仍跳过 L2 包缓存与 Kondo 目录），并将新发现目录记入历史热点。",
+                                "仅当需要主动发现新的 L0 清理目录时点击；日常巡检请优先点击左侧「历史优先巡检」。",
+                                "当前有后台任务正在执行，请等待完成后再触发巡检。",
+                            )
+                            .clicked()
+                            {
+                                run_guardian_full = true;
+                            }
+                            if btn_tip_disabled(
+                                ui.add_enabled(
+                                    self.busy_label.is_none(),
+                                    styled_btn("历史优先巡检", ACCENT_BLUE, ACCENT_BLUE_TEXT, Color32::WHITE),
+                                ),
+                                "按历史清理目录优先执行守护巡检（免全盘扫）",
+                                "优先销毁过期暂存备份，并按历史清理目录（告警盘优先）极速直击清理符合条件的 L0 零成本闲置垃圾；若无低水位应急需求或历史目录已缓解压力，直接跳过全盘扫描，大幅节省磁盘 I/O。",
+                                "点击后在后台执行并本地增量更新视图与下方审计日志；首次使用或刚调完规则，建议先点左侧「演练一次 (Dry-Run)」。",
                                 "当前有后台任务正在执行，请等待完成后再触发巡检。",
                             )
                             .clicked()
@@ -71,9 +91,9 @@ impl DiskWardenApp {
                                     self.busy_label.is_none(),
                                     styled_btn("演练一次 (Dry-Run)", BG_CONTROL, BORDER_CONTROL, TEXT_PRIMARY),
                                 ),
-                                "守护巡检模拟演练 (Dry-Run)",
-                                "完整模拟一次应用内守护巡检并统计将自动清理的 L0 项与预计释放空间，绝不删除或移动磁盘上的任何真实文件。",
-                                "修改规则或阈值后先点此演练验证范围，确认安全后再点右侧「立即守护巡检」。",
+                                "历史优先守护巡检模拟演练 (Dry-Run)",
+                                "模拟巡检，列出 L0 和到期暂存候选并估算可回收空间。演练会记录审计，不删除或移动目标。",
+                                "修改规则或阈值后先点此演练验证范围，确认安全后再点右侧「历史优先巡检」。",
                                 "当前有后台任务正在执行，请等待完成后再演练。",
                             )
                             .clicked()
@@ -83,7 +103,7 @@ impl DiskWardenApp {
                         });
                     });
                     ui.label(
-                        RichText::new("严格执行三级自治契约：仅在窗口运行/最小化期间自动直清零成本孤儿垃圾 (L0)；手动处理项（含建议暂存备份项）与核心保护项永不自动动刀，且绝不自动杀任何进程。")
+                        RichText::new(format!("首次使用仅监测。启用清理后，巡检会永久删除符合条件的 L0 文件及到期暂存。新暂存保留 {} 小时，已有暂存沿用登记的到期时间。", self.guardian_draft.trash_retention_hours))
                             .color(TEXT_MUTED)
                             .size(11.5),
                     );
@@ -91,16 +111,28 @@ impl DiskWardenApp {
 
                     ui.horizontal_wrapped(|ui| {
                         btn_tip(
-                            sleek_checkbox(ui, &mut self.guardian_cfg.enabled, "启用应用内守护"),
+                            sleek_checkbox(ui, &mut self.guardian_draft.enabled, "启用应用内守护"),
                             "启用应用内水位与定时守护",
-                            "开启后仅在 DiskWarden 窗口运行或最小化期间静默巡检水位并按策略清理 L0；退出窗口即完全停止，不写注册表、不建系统计划任务。",
+                            "窗口运行期间监测磁盘水位。自动清理需要单独授权。关闭此开关可暂停后台巡检，手动巡检仍按已保存的清理授权执行。",
                             "勾选开启或取消关闭，调整完毕后务必点击下方「保存守护策略」持久化。",
                         );
                         btn_tip(
-                            sleek_checkbox(ui, &mut self.guardian_cfg.auto_purge_l0, "自动直清 L0 零成本孤儿垃圾"),
-                            "允许自动直清 L0 孤儿垃圾",
-                            "授权守护引擎在定时巡检或低水位触发时自动删除 L0 零恢复成本垃圾（如冷却期满的 %TEMP% 残片与旧构建哈希）；取消勾选则只做水位监测提醒不自动删除。",
+                            sleek_checkbox(ui, &mut self.guardian_draft.auto_purge_l0, "允许清理 L0 和销毁到期暂存"),
+                            "授权守护清理 L0 和销毁到期暂存",
+                            "授权手动巡检、定时巡检和低水位巡检永久删除符合规则的 L0 文件及到期暂存。取消勾选后只监测水位，仍可演练。",
                             "勾选或取消后点击下方「保存守护策略」使其生效。",
+                        );
+                        btn_tip(
+                            sleek_checkbox(ui, &mut self.guardian_draft.history_first, "优先按历史清理目录腾空间 (免全盘扫)"),
+                            "启用历史清理目录优先直击策略",
+                            "每次低水位或定时守护触发时，优先直接按历史已清理目录与已知热点腾空间，避免一上来就全盘扫描所有目录消耗磁盘 I/O。",
+                            "强烈推荐保持勾选；修改后点击下方「保存守护策略」持久化。",
+                        );
+                        btn_tip(
+                            sleek_checkbox(ui, &mut self.guardian_draft.fallback_full_scan_on_critical, "低水位未缓解时允许回退探索"),
+                            "允许低水位应急回退轻量 L0 探索扫描",
+                            "当某分区跌破低水位阈值且按历史目录清理后仍处于 Critical 时，允许在满足冷却间隔后回退执行一次轻量 L0 探索扫描（跳过 L2 巨型包缓存与 Kondo 目录）。",
+                            "若希望绝不自动探索全盘，可取消勾选；修改后点击「保存守护策略」保存。",
                         );
                     });
                     ui.add_space(6.0);
@@ -108,28 +140,35 @@ impl DiskWardenApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("关注水位(GB):").color(TEXT_SECONDARY).size(12.0));
                         input_tip(
-                            ui.add(egui::DragValue::new(&mut self.guardian_cfg.warning_free_gb).range(5..=200)),
+                            ui.add(egui::DragValue::new(&mut self.guardian_draft.warning_free_gb).range(5..=200)),
                             "分区关注水位阈值 (GB)",
                             "当某分区剩余空间低于此数值时，顶部水位胶囊将变为琥珀色关注告警，提示提前规划治理。",
                             "左右拖动数值或双击输入具体 GB 数（5-200），改完后点击「保存守护策略」。",
                         );
                         ui.label(RichText::new("低水位触发(GB):").color(TEXT_SECONDARY).size(12.0));
                         input_tip(
-                            ui.add(egui::DragValue::new(&mut self.guardian_cfg.critical_free_gb).range(2..=100)),
+                            ui.add(egui::DragValue::new(&mut self.guardian_draft.critical_free_gb).range(2..=100)),
                             "低水位自动触发阈值 (GB)",
-                            "当任意分区剩余空间跌破此数值时，顶部水位变为红色低水位告警，并主动触发应用内守护清理 L0 孤儿垃圾与过期暂存。",
+                            "任意分区剩余空间低于此阈值时显示告警。只有同时启用后台守护和清理授权，才会触发低水位清理。",
                             "左右拖动或双击输入 GB 数（2-100，应小于关注水位），改完后点击「保存守护策略」。",
                         );
                         ui.label(RichText::new("定时巡检(分钟):").color(TEXT_SECONDARY).size(12.0));
                         input_tip(
-                            ui.add(egui::DragValue::new(&mut self.guardian_cfg.sweep_interval_minutes).range(15..=1440)),
+                            ui.add(egui::DragValue::new(&mut self.guardian_draft.sweep_interval_minutes).range(15..=1440)),
                             "应用内定时巡检周期 (分钟)",
-                            "程序窗口保持运行期间，每隔指定分钟数自动执行一次常规 L0 守护巡检（默认 360 分钟即 6 小时）。",
+                            "程序窗口保持运行期间，每隔指定分钟数自动执行一次历史优先 L0 守护巡检（默认 360 分钟即 6 小时）。",
                             "拖动或双击输入分钟数（15-1440），改完后点击「保存守护策略」。",
                         );
-                        ui.label(RichText::new("暂存备份保留期(小时):").color(TEXT_SECONDARY).size(12.0));
+                        ui.label(RichText::new("回退全盘冷却(小时):").color(TEXT_SECONDARY).size(12.0));
                         input_tip(
-                            ui.add(egui::DragValue::new(&mut self.guardian_cfg.trash_retention_hours).range(1..=336)),
+                            ui.add(egui::DragValue::new(&mut self.guardian_draft.full_scan_cooldown_hours).range(1..=168)),
+                            "低水位回退探索扫描冷却间隔 (小时)",
+                            "防止某分区持续处于低水位时每隔几十分钟就反复回退全盘扫描消耗磁盘 I/O（默认 24 小时内最多回退探索一次，其余轮次仅极速查历史目录）。",
+                            "拖动或双击输入小时数（1-168，默认 24），改完后点击「保存守护策略」。",
+                        );
+                        ui.label(RichText::new("暂存保留期(小时):").color(TEXT_SECONDARY).size(12.0));
+                        input_tip(
+                            ui.add(egui::DragValue::new(&mut self.guardian_draft.trash_retention_hours).range(1..=336)),
                             "同盘暂存备份保留时长 (小时)",
                             "决定新移入 .diskwarden-trash 暂存备份站条目的默认后悔期（默认 48 小时），超期后可被守护或「清理全部到期项」销毁。",
                             "拖动或双击输入小时数（1-336，即最长 14 天），改完后点击「保存守护策略」。",
@@ -138,7 +177,7 @@ impl DiskWardenApp {
                         if btn_tip(
                             ui.add(styled_btn("保存守护策略", ACCENT_EMERALD_BG, ACCENT_EMERALD, ACCENT_EMERALD_TEXT)),
                             "保存守护策略配置",
-                            "将上方守护开关、水位阈值、巡检间隔与暂存保留期持久化写入数据目录的 guardian.toml 文件。",
+                            "将上方守护开关、历史优先策略、水位阈值、巡检间隔、回退冷却与暂存保留期持久化写入数据目录的 guardian.toml 文件。",
                             "调整任意守护参数后点击保存，下次启动程序会自动加载最新策略。",
                         )
                         .clicked()
@@ -147,6 +186,82 @@ impl DiskWardenApp {
                         }
                     });
 
+                    if self.guardian_draft != self.guardian_cfg {
+                        ui.label(RichText::new("守护策略有未保存的改动，巡检仍使用上次保存的配置。")
+                            .color(ACCENT_ROSE_TEXT).size(12.0));
+                    }
+                    if !self.history_summary.top_targets.is_empty() {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                RichText::new(format!(
+                                    "历史热点（共 {} 处 · 已清理 {} 处 · 累计净释放 {}）",
+                                    self.history_summary.total_targets,
+                                    self.history_summary.cleaned_targets,
+                                    crate::platform_fs::format_bytes_signed(self.history_summary.cumulative_freed_bytes),
+                                ))
+                                .color(TEXT_SECONDARY)
+                                .size(11.8)
+                                .strong(),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        for ht in self.history_summary.top_targets.iter().take(5) {
+                            Frame::new()
+                                .fill(BG_ROW_SUB)
+                                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if !ht.drive.is_empty() {
+                                            draw_pill(ui, &ht.drive, BG_CONTROL, TEXT_PRIMARY);
+                                        }
+                                        let (t_bg, t_fg) = if ht.tier == "L0" {
+                                            (ACCENT_CYAN_BG, ACCENT_CYAN_TEXT)
+                                        } else {
+                                            (ACCENT_BLUE_BG, ACCENT_BLUE_TEXT)
+                                        };
+                                        draw_pill(ui, &ht.tier, t_bg, t_fg);
+                                        if ht.clean_count > 0 {
+                                            draw_pill(
+                                                ui,
+                                                &format!(
+                                                    "已清理 {} 次 · 释放 {}",
+                                                    ht.clean_count,
+                                                    format_bytes(ht.total_freed_bytes)
+                                                ),
+                                                ACCENT_EMERALD_BG,
+                                                ACCENT_EMERALD_TEXT,
+                                            );
+                                        } else {
+                                            draw_pill(
+                                                ui,
+                                                &format!("热点 {}", format_bytes(ht.last_seen_bytes)),
+                                                BG_CONTROL,
+                                                TEXT_MUTED,
+                                            );
+                                        }
+                                        ui.label(
+                                            RichText::new(&ht.name)
+                                                .color(TEXT_PRIMARY)
+                                                .size(11.0)
+                                                .strong(),
+                                        );
+                                        if path_link_label(ui, &ht.path, 10.5, true, false) {
+                                            open_explorer_path = Some(ht.path.clone());
+                                        }
+                                    });
+                                });
+                            ui.add_space(2.0);
+                        }
+                    }
+
                     if !self.guardian_runs.is_empty() {
                         ui.add_space(8.0);
                         ui.separator();
@@ -154,7 +269,7 @@ impl DiskWardenApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "近期守护审计日志（累计静默释放 {} · 共 {} 条）:",
+                                    "近期守护记录（累计释放 {} · 最近 {} 条）",
                                     format_bytes(self.guardian_total_freed),
                                     self.guardian_runs.len()
                                 ))
@@ -218,6 +333,26 @@ impl DiskWardenApp {
                                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                             ui.spacing_mut().item_spacing.x = 6.0;
                                             draw_pill(ui, trig_lbl, trig_bg, trig_fg);
+                                            if r.full_scan_skipped
+                                                && matches!(
+                                                    r.scan_mode.as_str(),
+                                                    "history_first" | "history_only"
+                                                )
+                                            {
+                                                draw_pill(
+                                                    ui,
+                                                    "免全盘扫",
+                                                    ACCENT_EMERALD_BG,
+                                                    ACCENT_EMERALD_TEXT,
+                                                );
+                                            } else if r.scan_mode == "history_plus_fallback" {
+                                                draw_pill(
+                                                    ui,
+                                                    "回退探索",
+                                                    ACCENT_AMBER_BG,
+                                                    ACCENT_AMBER_TEXT,
+                                                );
+                                            }
                                             ui.label(
                                                 RichText::new(format_rfc3339_local(&r.started_at))
                                                     .color(TEXT_SECONDARY)
@@ -293,7 +428,7 @@ impl DiskWardenApp {
                         });
                     });
                     ui.label(
-                        RichText::new("将 DiskWarden 的 disk_guardian_status / register_scratch_lease / reclaim_completed_scratch / inspect_reclaimable_bloat 接入本机 AI 工具，让 AI 学会查水位、登记沙盒 TTL 与受控回收。")
+                        RichText::new("为 Codex / Antigravity / OpenCode / Claude Code / Cursor / WorkBuddy 接入 DiskWarden Skill 与 stdio MCP：除查水位、登记沙盒 TTL 与受控回收外，现已支持通过 list_cleanup_rules / preview_cleanup_rule / add_cleanup_rule / set_cleanup_rule_enabled / remove_cleanup_rule（及 CLI `diskwarden rules`）让 AI 直接为软件新增、试扫预览、启停或管理清理与保护规则。")
                             .color(TEXT_MUTED)
                             .size(11.5),
                     );
@@ -334,19 +469,49 @@ impl DiskWardenApp {
                     ui.add_space(8.0);
                     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("diskwarden.exe"));
                     let snippet = render_mcp_json_snippet(&exe);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("通用 MCP 配置片段:").color(TEXT_SECONDARY).size(11.5));
+                    let opencode_snippet = render_opencode_mcp_snippet(&exe);
+                    let codex_snippet = render_codex_mcp_toml_snippet(&exe);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("手动 MCP 配置片段:").color(TEXT_SECONDARY).size(11.5));
                         if btn_tip(
-                            ui.add(styled_btn("复制 MCP JSON", BG_CONTROL, BORDER_CONTROL, TEXT_PRIMARY)),
+                            ui.add(styled_btn("复制通用 MCP JSON", BG_CONTROL, BORDER_CONTROL, TEXT_PRIMARY)),
                             "复制通用 MCP JSON 配置片段",
-                            "复制指向当前 diskwarden.exe 的标准 stdio MCP JSON 配置到系统剪贴板。",
-                            "点击复制后粘贴到任意支持 MCP 的自定义 AI 客户端 mcpServers 配置中即可接入 DiskWarden 工具集。",
+                            "复制指向当前 diskwarden.exe 的标准 mcpServers JSON 配置到剪贴板，适用于 Antigravity / Cursor / Claude Code / WorkBuddy。",
+                            "点击复制后粘贴到对应客户端的 mcp_config.json / mcp.json 中即可接入。",
                         )
                         .clicked()
                         {
                             ctx.copy_text(snippet.clone());
                             self.set_simple_toast(
-                                "已复制 DiskWarden MCP JSON 配置到剪贴板",
+                                "已复制通用 MCP JSON 配置到剪贴板 (Antigravity / Cursor / Claude Code / WorkBuddy)",
+                                ACCENT_EMERALD_TEXT,
+                            );
+                        }
+                        if btn_tip(
+                            ui.add(styled_btn("复制 OpenCode JSON", BG_CONTROL, BORDER_CONTROL, TEXT_PRIMARY)),
+                            "复制 OpenCode MCP JSON 配置片段",
+                            "复制符合 OpenCode opencode.json 规范（mcp.diskwarden + type=local）的配置片段到剪贴板。",
+                            "点击复制后合并到 ~/.config/opencode/opencode.json 的 mcp 字段即可接入。",
+                        )
+                        .clicked()
+                        {
+                            ctx.copy_text(opencode_snippet.clone());
+                            self.set_simple_toast(
+                                "已复制 OpenCode MCP JSON 配置到剪贴板 (~/.config/opencode/opencode.json)",
+                                ACCENT_EMERALD_TEXT,
+                            );
+                        }
+                        if btn_tip(
+                            ui.add(styled_btn("复制 Codex TOML", BG_CONTROL, BORDER_CONTROL, TEXT_PRIMARY)),
+                            "复制 Codex MCP TOML 配置片段",
+                            "复制符合 Codex ~/.codex/config.toml 规范的 [mcp_servers.diskwarden] 配置片段到剪贴板。",
+                            "点击复制后追加到 ~/.codex/config.toml 即可接入。",
+                        )
+                        .clicked()
+                        {
+                            ctx.copy_text(codex_snippet.clone());
+                            self.set_simple_toast(
+                                "已复制 Codex MCP TOML 配置到剪贴板 (~/.codex/config.toml)",
                                 ACCENT_EMERALD_TEXT,
                             );
                         }
@@ -396,16 +561,64 @@ impl DiskWardenApp {
                                 .color(TEXT_PRIMARY)
                                 .strong(),
                         );
+                        let ai_rule_count = self
+                            .rules_cfg
+                            .temp_rules
+                            .iter()
+                            .filter(|r| r.created_by.is_some())
+                            .count()
+                            + self
+                                .rules_cfg
+                                .retain_rules
+                                .iter()
+                                .filter(|r| r.created_by.is_some())
+                                .count()
+                            + self
+                                .rules_cfg
+                                .workspace_artifact_rules
+                                .iter()
+                                .filter(|r| r.created_by.is_some())
+                                .count()
+                            + self
+                                .rules_cfg
+                                .sandbox_roots
+                                .iter()
+                                .filter(|r| r.created_by.is_some())
+                                .count()
+                            + self
+                                .rules_cfg
+                                .custom_rules
+                                .iter()
+                                .filter(|r| r.created_by.is_some())
+                                .count();
+                        if ai_rule_count > 0 {
+                            draw_pill(
+                                ui,
+                                &format!("AI Agent 规则 {ai_rule_count} 条"),
+                                ACCENT_VIOLET_BG,
+                                ACCENT_VIOLET_TEXT,
+                            );
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if btn_tip(
                                 ui.add(styled_btn("保存规则到 rules.toml", ACCENT_EMERALD_BG, ACCENT_EMERALD, ACCENT_EMERALD_TEXT)),
                                 "保存当前规则到 rules.toml",
-                                "将下方所有内置规则开关状态与自定义目录规则持久化写入本地 rules.toml 文件。",
+                                "将下方所有内置规则开关状态与自定义/AI 规则持久化写入本地 rules.toml 文件。",
                                 "勾选/取消任意规则后点击保存，再回到「五环磁盘治理」点「全景五环扫描」即可按新规则生效。",
                             )
                             .clicked()
                             {
                                 save_rules = true;
+                            }
+                            if btn_tip(
+                                ui.add(styled_btn("从磁盘重载", BG_CONTROL, BORDER_CONTROL, TEXT_PRIMARY)),
+                                "从 rules.toml 重新加载规则",
+                                "立刻从磁盘读取最新的 rules.toml（例如 Codex / Antigravity / OpenCode 刚通过 MCP 或 CLI 新增的规则），覆盖当前未保存勾选状态。",
+                                "当外部 AI Agent 新增或修改规则后，若未自动刷新可点击此处手动重载。",
+                            )
+                            .clicked()
+                            {
+                                reload_rules = true;
                             }
                             if btn_tip(
                                 ui.add(styled_btn("导出默认规则文件", BG_CONTROL, BORDER_CONTROL, TEXT_PRIMARY)),
@@ -419,50 +632,115 @@ impl DiskWardenApp {
                             }
                         });
                     });
+                    if self.rules_external_change_pending {
+                        ui.add_space(6.0);
+                        Frame::new()
+                            .fill(ACCENT_AMBER_BG)
+                            .stroke(Stroke::new(1.0, ACCENT_AMBER))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("检测到外部（如 AI Agent / CLI）更新了 rules.toml，因本页有未保存修改暂未自动覆盖。")
+                                            .color(ACCENT_AMBER_TEXT)
+                                            .size(11.5),
+                                    );
+                                    if ui
+                                        .add(compact_btn(
+                                            "立即重载最新规则",
+                                            BG_CONTROL,
+                                            ACCENT_AMBER,
+                                            ACCENT_AMBER_TEXT,
+                                        ))
+                                        .clicked()
+                                    {
+                                        reload_rules = true;
+                                    }
+                                });
+                            });
+                    }
                     ui.add_space(6.0);
 
+                    let builtin_ids = RulesConfig::builtin_rule_ids();
+
                     ui.label(RichText::new("%TEMP% 孤儿批次规则:").color(TEXT_SECONDARY).size(12.0).strong());
-                    for r in &mut self.rules_cfg.temp_rules {
-                        ui.horizontal(|ui| {
+                    let mut del_temp_idx = None;
+                    for (idx, r) in self.rules_cfg.temp_rules.iter_mut().enumerate() {
+                        ui.horizontal_wrapped(|ui| {
                             let desc = if r.description.is_empty() {
                                 format!("匹配 %TEMP% 下的 {}，冷却 {} 小时后纳入扫描（等级 {}）。", r.globs.join(", "), r.min_age_hours, r.restore_cost)
                             } else {
                                 r.description.clone()
                             };
-                            btn_tip(
+                            if btn_tip(
                                 sleek_checkbox(ui, &mut r.enabled, &r.name),
                                 format!("规则开关：{}", r.name),
                                 desc,
                                 "勾选启用或取消停用该 %TEMP% 规则，调整后请点右上角「保存规则到 rules.toml」。",
-                            );
+                            )
+                            .changed()
+                            {
+                                self.rules_dirty = true;
+                            }
                             draw_pill(ui, &r.restore_cost, ACCENT_CYAN_BG, ACCENT_CYAN_TEXT);
+                            if let Some(agent) = r.created_by.as_deref() {
+                                draw_pill(ui, &format!("AI: {agent}"), ACCENT_VIOLET_BG, ACCENT_VIOLET_TEXT);
+                            }
+                            let keep_hint = r
+                                .keep_latest_n
+                                .map(|n| format!(" · 保留最新 {n} 项"))
+                                .unwrap_or_default();
                             ui.label(
                                 RichText::new(format!(
-                                    "{} · 冷却 {}h",
+                                    "{} · 冷却 {}h{}",
                                     r.globs.join(", "),
-                                    r.min_age_hours
+                                    r.min_age_hours,
+                                    keep_hint
                                 ))
                                 .color(TEXT_MUTED)
                                 .size(11.0),
                             );
+                            if !builtin_ids.contains(&r.id) {
+                                if ui
+                                    .add(compact_btn("删除", ACCENT_ROSE_BG, ACCENT_ROSE, ACCENT_ROSE_TEXT))
+                                    .clicked()
+                                {
+                                    del_temp_idx = Some(idx);
+                                }
+                            }
                         });
+                    }
+                    if let Some(i) = del_temp_idx {
+                        self.rules_cfg.temp_rules.remove(i);
+                        save_rules = true;
                     }
 
                     ui.add_space(6.0);
-                    ui.label(RichText::new("工程裁剪与多轮沙盒根:").color(TEXT_SECONDARY).size(12.0).strong());
-                    for r in &mut self.rules_cfg.retain_rules {
-                        ui.horizontal(|ui| {
+                    ui.label(RichText::new("工程裁剪、构建产物与多轮沙盒根:").color(TEXT_SECONDARY).size(12.0).strong());
+                    let mut del_retain_idx = None;
+                    for (idx, r) in self.rules_cfg.retain_rules.iter_mut().enumerate() {
+                        ui.horizontal_wrapped(|ui| {
                             let desc = if r.description.is_empty() {
                                 format!("扫描工程内的 {}，仅保留最新 {} 项，裁剪更旧的构建哈希副本。", r.target_rel_suffix, r.keep_latest_n)
                             } else {
                                 r.description.clone()
                             };
-                            btn_tip(
+                            if btn_tip(
                                 sleek_checkbox(ui, &mut r.enabled, &r.name),
                                 format!("裁剪规则开关：{}", r.name),
                                 desc,
                                 "勾选启用或取消停用该工程裁剪规则，修改后点右上角「保存规则到 rules.toml」生效。",
-                            );
+                            )
+                            .changed()
+                            {
+                                self.rules_dirty = true;
+                            }
+                            draw_pill(ui, &r.restore_cost, ACCENT_CYAN_BG, ACCENT_CYAN_TEXT);
+                            if let Some(agent) = r.created_by.as_deref() {
+                                draw_pill(ui, &format!("AI: {agent}"), ACCENT_VIOLET_BG, ACCENT_VIOLET_TEXT);
+                            }
                             ui.label(
                                 RichText::new(format!(
                                     "{} (保留最新 {} 项)",
@@ -471,21 +749,92 @@ impl DiskWardenApp {
                                 .color(TEXT_MUTED)
                                 .size(11.0),
                             );
+                            if !builtin_ids.contains(&r.id) {
+                                if ui
+                                    .add(compact_btn("删除", ACCENT_ROSE_BG, ACCENT_ROSE, ACCENT_ROSE_TEXT))
+                                    .clicked()
+                                {
+                                    del_retain_idx = Some(idx);
+                                }
+                            }
                         });
                     }
-                    for s in &mut self.rules_cfg.sandbox_roots {
-                        ui.horizontal(|ui| {
+                    if let Some(i) = del_retain_idx {
+                        self.rules_cfg.retain_rules.remove(i);
+                        save_rules = true;
+                    }
+
+                    let mut del_ws_idx = None;
+                    for (idx, r) in self.rules_cfg.workspace_artifact_rules.iter_mut().enumerate() {
+                        ui.horizontal_wrapped(|ui| {
+                            let desc = if r.description.is_empty() {
+                                format!("工程构建产物规则（{}），冷却 {}h（等级 {}）。", r.kind, r.min_age_hours, r.restore_cost)
+                            } else {
+                                r.description.clone()
+                            };
+                            if btn_tip(
+                                sleek_checkbox(ui, &mut r.enabled, &r.name),
+                                format!("工程产物规则开关：{}", r.name),
+                                desc,
+                                "勾选启用或取消停用该工程产物规则，修改后点右上角「保存规则到 rules.toml」生效。",
+                            )
+                            .changed()
+                            {
+                                self.rules_dirty = true;
+                            }
+                            draw_pill(ui, &r.restore_cost, ACCENT_BLUE_BG, ACCENT_BLUE_TEXT);
+                            if let Some(agent) = r.created_by.as_deref() {
+                                draw_pill(ui, &format!("AI: {agent}"), ACCENT_VIOLET_BG, ACCENT_VIOLET_TEXT);
+                            }
+                            let target_hint = r
+                                .rel_path
+                                .as_deref()
+                                .or(r.parent_dir.as_deref())
+                                .unwrap_or("-");
+                            ui.label(
+                                RichText::new(format!(
+                                    "[{}] {} · 冷却 {}h",
+                                    r.kind, target_hint, r.min_age_hours
+                                ))
+                                .color(TEXT_MUTED)
+                                .size(11.0),
+                            );
+                            if !builtin_ids.contains(&r.id) {
+                                if ui
+                                    .add(compact_btn("删除", ACCENT_ROSE_BG, ACCENT_ROSE, ACCENT_ROSE_TEXT))
+                                    .clicked()
+                                {
+                                    del_ws_idx = Some(idx);
+                                }
+                            }
+                        });
+                    }
+                    if let Some(i) = del_ws_idx {
+                        self.rules_cfg.workspace_artifact_rules.remove(i);
+                        save_rules = true;
+                    }
+
+                    let mut del_sb_idx = None;
+                    for (idx, s) in self.rules_cfg.sandbox_roots.iter_mut().enumerate() {
+                        ui.horizontal_wrapped(|ui| {
                             let desc = if s.description.is_empty() {
-                                format!("将该目录（{}）纳入第二环 Agent 沙盒扫描根（扫描深度 {}）。", s.path, s.bucket_depth)
+                                format!("将该目录（{}）纳入 C2 Agent 沙盒扫描根（扫描深度 {}）。", s.path, s.bucket_depth)
                             } else {
                                 s.description.clone()
                             };
-                            btn_tip(
+                            if btn_tip(
                                 sleek_checkbox(ui, &mut s.enabled, &s.name),
                                 format!("沙盒根目录开关：{}", s.name),
                                 desc,
                                 "勾选启用或取消停用该沙盒目录扫描，修改后点右上角「保存规则到 rules.toml」。",
-                            );
+                            )
+                            .changed()
+                            {
+                                self.rules_dirty = true;
+                            }
+                            if let Some(agent) = s.created_by.as_deref() {
+                                draw_pill(ui, &format!("AI: {agent}"), ACCENT_VIOLET_BG, ACCENT_VIOLET_TEXT);
+                            }
                             if path_link_label(ui, &s.path, 11.0, false, false) {
                                 open_explorer_path = Some(s.path.clone());
                             }
@@ -494,7 +843,76 @@ impl DiskWardenApp {
                                     .color(TEXT_MUTED)
                                     .size(11.0),
                             );
+                            if !builtin_ids.contains(&s.id) {
+                                if ui
+                                    .add(compact_btn("删除", ACCENT_ROSE_BG, ACCENT_ROSE, ACCENT_ROSE_TEXT))
+                                    .clicked()
+                                {
+                                    del_sb_idx = Some(idx);
+                                }
+                            }
                         });
+                    }
+                    if let Some(i) = del_sb_idx {
+                        self.rules_cfg.sandbox_roots.remove(i);
+                        save_rules = true;
+                    }
+
+                    if !self.rules_cfg.extra_workspace_roots.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("额外工程扫描根 (extra_workspace_roots):")
+                                .color(TEXT_SECONDARY)
+                                .size(12.0)
+                                .strong(),
+                        );
+                        let mut del_extra_idx = None;
+                        for (idx, root_path) in self.rules_cfg.extra_workspace_roots.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                if path_link_label(ui, root_path, 11.5, false, false) {
+                                    open_explorer_path = Some(root_path.clone());
+                                }
+                                if ui
+                                    .add(compact_btn("移除", ACCENT_ROSE_BG, ACCENT_ROSE, ACCENT_ROSE_TEXT))
+                                    .clicked()
+                                {
+                                    del_extra_idx = Some(idx);
+                                }
+                            });
+                        }
+                        if let Some(i) = del_extra_idx {
+                            self.rules_cfg.extra_workspace_roots.remove(i);
+                            save_rules = true;
+                        }
+                    }
+
+                    if !self.rules_cfg.protected_globs.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("永久保护白名单 (L3 protected_globs):")
+                                .color(TEXT_SECONDARY)
+                                .size(12.0)
+                                .strong(),
+                        );
+                        let builtin_wl = RulesConfig::builtin().protected_globs;
+                        let mut del_wl_idx = None;
+                        ui.horizontal_wrapped(|ui| {
+                            for (idx, pat) in self.rules_cfg.protected_globs.iter().enumerate() {
+                                draw_pill(ui, pat, ACCENT_EMERALD_BG, ACCENT_EMERALD_TEXT);
+                                if !builtin_wl.iter().any(|b| b.eq_ignore_ascii_case(pat)) {
+                                    if ui
+                                        .add(compact_btn("×", ACCENT_ROSE_BG, ACCENT_ROSE, ACCENT_ROSE_TEXT))
+                                        .clicked()
+                                    {
+                                        del_wl_idx = Some(idx);
+                                    }
+                                }
+                            }
+                        });
+                        if let Some(i) = del_wl_idx {
+                            self.rules_cfg.protected_globs.remove(i);
+                            save_rules = true;
+                        }
                     }
 
                     ui.add_space(8.0);
@@ -555,7 +973,7 @@ impl DiskWardenApp {
                                 btn_tip(
                                     ui.selectable_value(&mut self.new_rule_tier, "L0".into(), "自动直清 (L0)"),
                                     "自动直清 (L0 · fast_purge)",
-                                    "标记为零成本垃圾：默认策略为极速直删，且允许应用内自动守护静默清理。",
+                                    "标记为零成本垃圾：默认策略为极速直删，且允许应用内自动守护在已冷却且无进程/句柄引用时静默清理（L0 强制 >= 1h 冷却）。",
                                     "仅对 100% 可丢弃的日志/临时产物选择此项。",
                                 );
                                 btn_tip(
@@ -565,7 +983,7 @@ impl DiskWardenApp {
                                         "手动处理 (建议暂存备份)",
                                     ),
                                     "手动处理 (L2 · 同盘暂存备份)",
-                                    "标记为人工决策项：默认策略为 48h 同盘暂存备份，应用内自动守护绝不自动动刀。",
+                                    "仅手动处理。建议先同盘暂存，保留期由守护设置决定。暂存本身不释放空间。",
                                     "不确定是否可删的目录优先选择此项，更安全。",
                                 );
                             });
@@ -606,8 +1024,14 @@ impl DiskWardenApp {
                                     } else {
                                         globs
                                     },
-                                    min_age_hours: self.new_rule_age_h,
+                                    min_age_hours: if self.new_rule_tier == "L0" {
+                                        self.new_rule_age_h.max(1)
+                                    } else {
+                                        self.new_rule_age_h
+                                    },
                                     keep_latest_n: None,
+                                    hash_dirs_only: false,
+                                    keep_file_globs: Vec::new(),
                                     restore_cost: self.new_rule_tier.clone(),
                                     action: if self.new_rule_tier == "L0" {
                                         "fast_purge".into()
@@ -615,6 +1039,9 @@ impl DiskWardenApp {
                                         "same_volume_trash".into()
                                     },
                                     description: "用户自定义目录清理规则".into(),
+                                    lock_hints: Vec::new(),
+                                    created_by: None,
+                                    updated_at: Some(Utc::now().to_rfc3339()),
                                 });
                                 self.new_rule_name.clear();
                                 self.new_rule_dir.clear();
@@ -628,19 +1055,30 @@ impl DiskWardenApp {
                         ui.add_space(6.0);
                         let mut del_idx = None;
                         for (idx, cr) in self.rules_cfg.custom_rules.iter_mut().enumerate() {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 let cr_name = cr.name.clone();
-                                btn_tip(
+                                if btn_tip(
                                     sleek_checkbox(ui, &mut cr.enabled, &cr.name),
                                     format!("自定义规则开关：{cr_name}"),
                                     format!("控制是否启用目录 {} ({:?}) 的扫描规则。", cr.root_dir, cr.globs),
                                     "勾选启用或取消临时停用，修改后点右上角「保存规则到 rules.toml」。",
-                                );
+                                )
+                                .changed()
+                                {
+                                    self.rules_dirty = true;
+                                }
                                 draw_pill(ui, &cr.restore_cost, ACCENT_EMERALD_BG, ACCENT_EMERALD_TEXT);
+                                if let Some(agent) = cr.created_by.as_deref() {
+                                    draw_pill(ui, &format!("AI: {agent}"), ACCENT_VIOLET_BG, ACCENT_VIOLET_TEXT);
+                                }
+                                let keep_hint = cr
+                                    .keep_latest_n
+                                    .map(|n| format!(", 保留最新 {n} 项"))
+                                    .unwrap_or_default();
                                 ui.label(
                                     RichText::new(format!(
-                                        "{} ({:?}, 冷却 {}h)",
-                                        cr.root_dir, cr.globs, cr.min_age_hours
+                                        "{} ({:?}, 冷却 {}h{})",
+                                        cr.root_dir, cr.globs, cr.min_age_hours, keep_hint
                                     ))
                                     .color(TEXT_MUTED)
                                     .size(11.0),
@@ -679,17 +1117,21 @@ impl DiskWardenApp {
             let cfg_path = self.config.guardian_config_path();
             let audit = AuditStore::new(self.config.history_db_path());
             let detail = format!(
-                "enabled={}, auto_purge_l0={}, warning_free_gb={}GB, critical_free_gb={}GB, sweep_interval={}min, trash_retention={}h",
-                self.guardian_cfg.enabled,
-                self.guardian_cfg.auto_purge_l0,
-                self.guardian_cfg.warning_free_gb,
-                self.guardian_cfg.critical_free_gb,
-                self.guardian_cfg.sweep_interval_minutes,
-                self.guardian_cfg.trash_retention_hours
+                "enabled={}, auto_purge_l0={}, history_first={}, fallback_on_critical={}, full_scan_cooldown={}h, warning_free_gb={}GB, critical_free_gb={}GB, sweep_interval={}min, trash_retention={}h",
+                self.guardian_draft.enabled,
+                self.guardian_draft.auto_purge_l0,
+                self.guardian_draft.history_first,
+                self.guardian_draft.fallback_full_scan_on_critical,
+                self.guardian_draft.full_scan_cooldown_hours,
+                self.guardian_draft.warning_free_gb,
+                self.guardian_draft.critical_free_gb,
+                self.guardian_draft.sweep_interval_minutes,
+                self.guardian_draft.trash_retention_hours
             );
-            match self.config.save_guardian_config(&self.guardian_cfg) {
+            match self.config.save_guardian_config_checked(&self.guardian_draft, Some(&self.guardian_cfg)) {
                 Ok(()) => {
-                    let msg = format!("已保存应用内守护策略到 {}", cfg_path.display());
+                    self.guardian_cfg = self.guardian_draft.clone();
+                    let msg = format!("已保存守护策略，后台将在下一次轮询时生效：{}", cfg_path.display());
                     let rep = audit.record_config_save(
                         "config_change",
                         "save_guardian_config",
@@ -718,21 +1160,31 @@ impl DiskWardenApp {
                 }
             }
         }
+        if reload_rules {
+            self.reload_rules_from_disk(true, None);
+        }
         if save_rules {
             let rules_path = self.config.rules_path();
             let audit = AuditStore::new(self.config.history_db_path());
             let detail = format!(
-                "TEMP 规则 {}/{} 启用 | 裁剪规则 {}/{} 启用 | 沙盒根 {}/{} 启用 | 自定义规则 {} 条",
+                "TEMP 规则 {}/{} 启用 | 裁剪规则 {}/{} 启用 | 工程产物 {}/{} 启用 | 沙盒根 {}/{} 启用 | 自定义规则 {} 条 | 额外工程根 {} | 白名单 {}",
                 self.rules_cfg.temp_rules.iter().filter(|r| r.enabled).count(),
                 self.rules_cfg.temp_rules.len(),
                 self.rules_cfg.retain_rules.iter().filter(|r| r.enabled).count(),
                 self.rules_cfg.retain_rules.len(),
+                self.rules_cfg.workspace_artifact_rules.iter().filter(|r| r.enabled).count(),
+                self.rules_cfg.workspace_artifact_rules.len(),
                 self.rules_cfg.sandbox_roots.iter().filter(|r| r.enabled).count(),
                 self.rules_cfg.sandbox_roots.len(),
-                self.rules_cfg.custom_rules.len()
+                self.rules_cfg.custom_rules.len(),
+                self.rules_cfg.extra_workspace_roots.len(),
+                self.rules_cfg.protected_globs.len()
             );
             match self.config.save_rules(&self.rules_cfg) {
                 Ok(()) => {
+                    self.rules_file_mtime = self.config.rules_mtime();
+                    self.rules_dirty = false;
+                    self.rules_external_change_pending = false;
                     let msg = format!("已保存规则配置到 {}", rules_path.display());
                     let rep = audit.record_config_save(
                         "config_change",
@@ -766,6 +1218,7 @@ impl DiskWardenApp {
             let audit = AuditStore::new(self.config.history_db_path());
             match self.config.export_builtin_rules(true) {
                 Ok(p) => {
+                    self.reload_rules_from_disk(false, None);
                     let msg = format!("已导出内置规则库到 {}", p.display());
                     let rep = audit.record_config_save(
                         "config_change",
@@ -826,9 +1279,11 @@ impl DiskWardenApp {
             }
         }
         if run_guardian_dry {
-            self.start_guardian_sweep(ctx, true);
+            self.start_guardian_sweep_with_mode(ctx, true, GuardianScanMode::HistoryFirst);
         } else if run_guardian_live {
-            self.start_guardian_sweep(ctx, false);
+            self.start_guardian_sweep_with_mode(ctx, false, GuardianScanMode::HistoryFirst);
+        } else if run_guardian_full {
+            self.start_guardian_sweep_with_mode(ctx, false, GuardianScanMode::ForceFullScan);
         }
     }
 }

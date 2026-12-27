@@ -8,9 +8,33 @@ target_rel_suffix = ".dart_tool/flutter_build"
 hash_dirs_only = true
 keep_latest_n = 1
 keep_file_globs = ["dart_plugin_registrant.dart", "*.stamp", "*.json"]
-min_age_hours = 12
+min_age_hours = 1
 restore_cost = "L0"
 description = "Flutter 每次环境微调都会在 flutter_build 下新建 ~600MB 的 32 位哈希目录且从不淘汰旧哈希；保留最新 1 个并裁剪旧哈希。"
+
+[[retain_rules]]
+id = "workspace_test_cache_build_retain"
+name = "Flutter build/test_cache/build 历史测试缓存裁剪"
+enabled = true
+target_rel_suffix = "build/test_cache/build"
+hash_dirs_only = false
+keep_latest_n = 1
+keep_file_globs = []
+min_age_hours = 1
+restore_cost = "L0"
+description = "Flutter / Dart 测试编译缓存 build/test_cache/build 会堆积多个 ~550MB 的 .cache.dill / 快照文件；仅保留最新 1 项并裁剪历史旧缓存。"
+
+[[retain_rules]]
+id = "workspace_codegen_runs_retain"
+name = "Conjure / Gradle build/codegen-runs 历史运行裁剪"
+enabled = true
+target_rel_suffix = "build/codegen-runs"
+hash_dirs_only = false
+keep_latest_n = 1
+keep_file_globs = []
+min_age_hours = 1
+restore_cost = "L0"
+description = "Conjure / Gradle 代码生成任务在 build/codegen-runs 下每次生成独立 UUID 目录；仅保留最新 1 项并裁剪历史旧运行目录。"
 
 [[workspace_artifact_rules]]
 id = "workspace_flutter_verify_logs"

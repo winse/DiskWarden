@@ -1,0 +1,38 @@
+# 旧版个人环境示例。用 rules import-legacy-examples 预览，--apply 导入。
+# 所有示例初始停用，确认路径与匹配范围后再逐条启用。
+
+[[sandbox_roots]]
+id = "sandbox_h_run"
+name = "AI 运行实验沙盒 (H:\\run)"
+path = "H:\\run"
+bucket_depth = 2
+enabled = false
+description = "多轮并行 Agent 实验运行现场，按二层子目录分桶计算深层 mtime 与锁状态。"
+
+[[sandbox_roots]]
+id = "sandbox_h_codextemp"
+name = "Codex 临时运行区 (H:\\CodexTemp)"
+path = "H:\\CodexTemp"
+bucket_depth = 1
+enabled = false
+description = "Codex 并行任务派生的临时工作区。"
+
+[[sandbox_roots]]
+id = "sandbox_h_rm_p0_glob"
+name = "RM-P0 历史实验根目录 (H:\\rm-p0-*)"
+path = "H:\\"
+entry_glob = "rm-p0-*"
+bucket_depth = 1
+enabled = false
+description = "H 盘根目录下匹配 rm-p0-* 的多轮回归实验目录。"
+
+[[temp_rules]]
+id = "temp_foundry_codex_smoke"
+name = "Agent 冒烟与索引临时沙盒"
+enabled = false
+globs = ["foundry-rm-smoke-*", "foundry-mcp-tools*"]
+min_age_hours = 4
+restore_cost = "L0"
+action = "fast_purge"
+lock_hints = ["python.exe", "node.exe", "codex.exe"]
+description = "AI Agent 运行自动化验证或代码索引时生成的临时目录。"

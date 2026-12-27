@@ -1,6 +1,6 @@
 use crate::adapters::{
-    collect_files_with_suffixes, home_dir, iso_from_mtime, normalize_timestamp, SubdirSpec,
-    ToolAdapter,
+    collect_files_with_suffixes, home_dir, iso_from_mtime, local_share, normalize_timestamp,
+    ExtraRootSpec, SubdirSpec, ToolAdapter,
 };
 use crate::models::{MessageRecord, SessionRecord};
 use serde_json::Value;
@@ -60,6 +60,25 @@ impl ToolAdapter for ClaudeCodeAdapter {
                 false,
             ),
         ]
+    }
+
+    fn default_extra_roots(&self) -> Vec<ExtraRootSpec> {
+        vec![ExtraRootSpec {
+            name: "claude-local".into(),
+            path: local_share().join("claude"),
+            description: "Claude Code 本地版本二进制目录 (~/.local/share/claude，可裁剪旧版本仅保留最新 1 份)".into(),
+            recommended_strategies: vec!["ntfs_compress".into()],
+            cleanup_tier: "review".into(),
+            clear_children_only: false,
+            subdirs: vec![SubdirSpec::new(
+                "versions",
+                "versions",
+                "Claude Code 历史安装版本二进制（保留最新 1 份即可回收旧版）",
+                &["ntfs_compress"],
+                "review",
+                false,
+            )],
+        }]
     }
 
     fn discover_conversation_sources(&self, root: &Path) -> Vec<PathBuf> {

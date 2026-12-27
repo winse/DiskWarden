@@ -1,11 +1,17 @@
+pub mod sandbox_caches;
+
 use crate::adapters::home_dir;
 use crate::config::DiskWardenConfig;
+use crate::domains::agent_sprawl::sandbox_caches::{
+    attach_sandbox_build_caches, discover_sandbox_build_caches, DEFAULT_SANDBOX_CACHE_MIN_BYTES,
+};
 use crate::domains::CleanupDomainProvider;
 use crate::foundation::discovery::DiscoveredEnvironment;
 use crate::foundation::guard::git_guard::{inspect_git_worktree_health, run_git_silent};
 use crate::foundation::guard::ref_and_lease::CrossRefIndex;
-use crate::foundation::guard::SafetyGuard;
-use crate::foundation::platform_fs::{format_bytes, is_reparse_point, normalize_path_key};
+use crate::foundation::guard::{NodeGuardContext, SafetyGuard};
+use crate::foundation::platform_fs::{format_bytes, is_reparse_point, normalize_path_key, storage_path_key};
+use crate::foundation::rule_manager::expand_rule_path;
 use crate::foundation::scanner::{
     now_unix_secs, scan_shallow_buckets, scan_tree_aggregate, BucketScanItem,
 };
@@ -17,11 +23,15 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// 第二环：Agent 并行派生现场（多轮实验沙盒分桶 + 跨脚本引用图 + Git Worktree 孤儿剪枝 + Playwright 多版本内核）
+/// 第二环：Agent 并行派生现场（多轮实验沙盒分桶 + 内部构建缓存发现 + 跨脚本引用图 + Git Worktree 孤儿剪枝 + Playwright 多版本内核）
 pub struct AgentSprawlDomain {
     pub playwright_override: Option<PathBuf>,
     pub worktree_repos_override: Option<Vec<PathBuf>>,
     pub include_default_worktree_dirs: bool,
+    /// 是否同步发现沙盒与 Git Worktree 内部的构建/临时缓存，支持「不删沙盒、仅清内部构建缓存」与「整沙盒处理」双模式
+    pub scan_sandbox_build_caches: bool,
+    /// 沙盒内 L2 构建缓存最小收录字节数（默认 1 MB）
+    pub sandbox_cache_min_bytes: u64,
 }
 
 impl Default for AgentSprawlDomain {
@@ -30,6 +40,8 @@ impl Default for AgentSprawlDomain {
             playwright_override: None,
             worktree_repos_override: None,
             include_default_worktree_dirs: true,
+            scan_sandbox_build_caches: true,
+            sandbox_cache_min_bytes: DEFAULT_SANDBOX_CACHE_MIN_BYTES,
         }
     }
 }
@@ -49,20 +61,28 @@ impl CleanupDomainProvider for AgentSprawlDomain {
         let mut nodes = Vec::new();
         let now = now_unix_secs();
 
-        // 1. 多轮并行实验沙盒（H:\run / H:\CodexTemp / H:\rm-p0-* 等）+ 跨脚本硬编码引用图
-        nodes.extend(scan_sandbox_roots(rules, guard, now));
+        // 1. 多轮并行实验沙盒（H:\run / H:\CodexTemp / H:\rm-p0-* 等）+ 跨脚本硬编码引用图 + 内部构建缓存双模式发现
+        nodes.extend(scan_sandbox_roots_with_options(
+            rules,
+            guard,
+            now,
+            self.scan_sandbox_build_caches,
+            self.sandbox_cache_min_bytes,
+        ));
 
-        // 2. Git Worktree 孤儿工作树扫描（~/.codex/worktrees、~/.claude + 已发现 Git 主仓）
+        // 2. Git Worktree 孤儿工作树扫描（~/.codex/worktrees、~/.claude + 已发现 Git 主仓）+ 内部构建缓存发现
         let repos = self
             .worktree_repos_override
             .clone()
             .unwrap_or_else(|| discover_git_repos_under(&env.workspace_roots));
-        nodes.extend(scan_git_worktrees(
+        nodes.extend(scan_git_worktrees_with_options(
             &repos,
             self.include_default_worktree_dirs,
             rules,
             guard,
             now,
+            self.scan_sandbox_build_caches,
+            self.sandbox_cache_min_bytes,
         ));
 
         // 3. Playwright 多版本浏览器内核裁剪 (%LOCALAPPDATA%\ms-playwright -> retain_latest_n(1), L2)
@@ -81,18 +101,35 @@ impl CleanupDomainProvider for AgentSprawlDomain {
     }
 }
 
-/// 扫描所有启用的多轮实验沙盒根，并基于活跃/保护沙盒构建跨脚本硬编码引用图（CrossRefIndex）
+/// 扫描所有启用的多轮实验沙盒根，并基于活跃/保护沙盒构建跨脚本硬编码引用图（CrossRefIndex）与内部构建缓存树
 pub fn scan_sandbox_roots(
     rules: &RulesConfig,
     base_guard: &SafetyGuard,
     now: f64,
+) -> Vec<GovernanceNode> {
+    scan_sandbox_roots_with_options(
+        rules,
+        base_guard,
+        now,
+        true,
+        DEFAULT_SANDBOX_CACHE_MIN_BYTES,
+    )
+}
+
+pub fn scan_sandbox_roots_with_options(
+    rules: &RulesConfig,
+    base_guard: &SafetyGuard,
+    now: f64,
+    scan_internal_caches: bool,
+    min_cache_bytes: u64,
 ) -> Vec<GovernanceNode> {
     let mut all_buckets: Vec<(String, String, BucketScanItem)> = Vec::new();
     for spec in &rules.sandbox_roots {
         if !spec.enabled {
             continue;
         }
-        let root = Path::new(spec.path.trim());
+        let root_buf = expand_rule_path(&spec.path);
+        let root = root_buf.as_path();
         if !root.is_dir() {
             continue;
         }
@@ -228,10 +265,28 @@ pub fn scan_sandbox_roots(
                 .lock_evidence
                 .iter()
                 .any(|e| e.kind == LockKind::ActiveLease && !e.is_hard_blocker);
+            let has_active_lease = node
+                .lock_evidence
+                .iter()
+                .any(|e| e.kind == LockKind::ActiveLease && e.is_hard_blocker);
             if node.effective_tier == RestoreCostTier::L3 {
                 node.reclaimable_bytes = 0;
             } else if thermal == ThermalTier::Cold || has_expired_lease {
                 node.reclaimable_bytes = node.disk_bytes;
+            }
+
+            // 发现沙盒内部构建与临时缓存，使「不删沙盒、仅清内部构建缓存」与「整沙盒处理」两种模式均可独立执行
+            if scan_internal_caches && node.disk_bytes >= min_cache_bytes.min(64 * 1024) {
+                let cache_children = discover_sandbox_build_caches(
+                    &item.bucket_path,
+                    &item.display_name,
+                    has_active_lease,
+                    rules,
+                    base_guard,
+                    now,
+                    min_cache_bytes,
+                );
+                attach_sandbox_build_caches(&mut node, cache_children);
             }
             node
         })
@@ -294,7 +349,7 @@ fn parse_git_worktree_list(main_repo: &Path) -> Vec<ParsedWorktree> {
     let Some(raw) = run_git_silent(main_repo, &["worktree", "list", "--porcelain"]) else {
         return Vec::new();
     };
-    let main_key = normalize_path_key(main_repo);
+    let main_key = storage_path_key(main_repo);
     let mut out = Vec::new();
     let mut cur_path: Option<PathBuf> = None;
     let mut cur_branch = String::new();
@@ -305,7 +360,7 @@ fn parse_git_worktree_list(main_repo: &Path) -> Vec<ParsedWorktree> {
                  cur_branch: &mut String,
                  cur_prunable: &mut bool| {
         if let Some(p) = cur_path.take() {
-            if normalize_path_key(&p) != main_key {
+            if storage_path_key(&p) != main_key {
                 out.push(ParsedWorktree {
                     path: p,
                     branch: std::mem::take(cur_branch),
@@ -336,7 +391,7 @@ fn parse_git_worktree_list(main_repo: &Path) -> Vec<ParsedWorktree> {
     out
 }
 
-/// 扫描 Git Worktree 孤儿工作树（区分损坏失联 Worktree / 干净已合并 Worktree / Dirty 保护 Worktree）
+/// 扫描 Git Worktree 孤儿工作树（区分损坏失联 Worktree / 干净已合并 Worktree / Dirty 保护 Worktree，并发现其内部构建缓存）
 pub fn scan_git_worktrees(
     repos: &[PathBuf],
     include_default_agent_dirs: bool,
@@ -344,18 +399,38 @@ pub fn scan_git_worktrees(
     guard: &SafetyGuard,
     now: f64,
 ) -> Vec<GovernanceNode> {
+    scan_git_worktrees_with_options(
+        repos,
+        include_default_agent_dirs,
+        rules,
+        guard,
+        now,
+        true,
+        DEFAULT_SANDBOX_CACHE_MIN_BYTES,
+    )
+}
+
+pub fn scan_git_worktrees_with_options(
+    repos: &[PathBuf],
+    include_default_agent_dirs: bool,
+    rules: &RulesConfig,
+    guard: &SafetyGuard,
+    now: f64,
+    scan_internal_caches: bool,
+    min_cache_bytes: u64,
+) -> Vec<GovernanceNode> {
     let mut nodes = Vec::new();
     let mut seen_wt = HashSet::new();
 
     // A. 来自已发现 Git 主仓的 `git worktree list --porcelain`
     for repo in repos {
         for wt in parse_git_worktree_list(repo) {
-            let key = normalize_path_key(&wt.path);
+            let key = storage_path_key(&wt.path);
             if !seen_wt.insert(key) {
                 continue;
             }
             if wt.prunable || !wt.path.exists() {
-                nodes.push(GovernanceNode {
+                let mut prune_node = GovernanceNode {
                     id: format!("r2:wt_prune:{}", wt.path.display()),
                     ring: RingKind::AgentSprawl,
                     provider_id: "git_worktree".into(),
@@ -396,10 +471,27 @@ pub fn scan_git_worktrees(
                         "main_repo".into(),
                         wt.main_repo.to_string_lossy().into_owned(),
                     )]),
-                });
+                };
+                guard.evaluate_node_with_context(
+                    &mut prune_node,
+                    &NodeGuardContext {
+                        parent_workspace_dir: Some(&wt.main_repo),
+                        ..Default::default()
+                    },
+                );
+                nodes.push(prune_node);
                 continue;
             }
-            nodes.push(build_worktree_node(&wt.path, Some(&wt.main_repo), &wt.branch, rules, guard, now));
+            nodes.push(build_worktree_node(
+                &wt.path,
+                Some(&wt.main_repo),
+                &wt.branch,
+                rules,
+                guard,
+                now,
+                scan_internal_caches,
+                min_cache_bytes,
+            ));
         }
     }
 
@@ -420,11 +512,20 @@ pub fn scan_git_worktrees(
                     if !p.is_dir() || is_reparse_point(&p) {
                         continue;
                     }
-                    let key = normalize_path_key(&p);
+                    let key = storage_path_key(&p);
                     if !seen_wt.insert(key) {
                         continue;
                     }
-                    nodes.push(build_worktree_node(&p, None, "", rules, guard, now));
+                    nodes.push(build_worktree_node(
+                        &p,
+                        None,
+                        "",
+                        rules,
+                        guard,
+                        now,
+                        scan_internal_caches,
+                        min_cache_bytes,
+                    ));
                 }
             }
         }
@@ -433,6 +534,7 @@ pub fn scan_git_worktrees(
     nodes
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_worktree_node(
     wt_path: &Path,
     main_repo: Option<&Path>,
@@ -440,6 +542,8 @@ fn build_worktree_node(
     rules: &RulesConfig,
     guard: &SafetyGuard,
     now: f64,
+    scan_internal_caches: bool,
+    min_cache_bytes: u64,
 ) -> GovernanceNode {
     let agg = scan_tree_aggregate(wt_path);
     let age_h = if agg.deep_latest_mtime > 0.0 {
@@ -517,6 +621,24 @@ fn build_worktree_node(
     guard.evaluate_node(&mut node, true, false);
     if node.effective_tier == RestoreCostTier::L3 {
         node.reclaimable_bytes = 0;
+    }
+
+    // 即使 Worktree 处于 Dirty 保护（L3 禁止删除工作树），仍可单独发现并清理其内部的构建缓存（target/build/.dart_tool/node_modules 等）
+    if scan_internal_caches && node.disk_bytes >= min_cache_bytes.min(64 * 1024) {
+        let has_active_lease = node
+            .lock_evidence
+            .iter()
+            .any(|e| e.kind == LockKind::ActiveLease && e.is_hard_blocker);
+        let cache_children = discover_sandbox_build_caches(
+            wt_path,
+            &wt_name,
+            has_active_lease,
+            rules,
+            guard,
+            now,
+            min_cache_bytes,
+        );
+        attach_sandbox_build_caches(&mut node, cache_children);
     }
     node
 }

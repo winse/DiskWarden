@@ -84,6 +84,46 @@ impl ToolAdapter for CodexAdapter {
                 "safe",
                 true,
             ),
+            SubdirSpec::new(
+                "plugins-cache",
+                "plugins/cache",
+                "Codex 插件元数据与本地缓存（可安全清空重建）",
+                &["safe_quarantine", "ntfs_compress"],
+                "safe",
+                true,
+            ),
+            SubdirSpec::new(
+                "turn-diff-snapshots",
+                "turn-diff-snapshots",
+                "单轮对话 Diff 快照缓存（用于回看改动，清理不影响会话主记录）",
+                &["safe_quarantine", "ntfs_compress"],
+                "safe",
+                true,
+            ),
+            SubdirSpec::new(
+                "toolchains",
+                "toolchains",
+                "Codex 内置下载工具链（如 Dart SDK 等，不再使用时可隔离或迁移）",
+                &["ntfs_compress", "relocate_junction", "safe_quarantine"],
+                "review",
+                false,
+            ),
+            SubdirSpec::new(
+                ".sandbox-bin",
+                ".sandbox-bin",
+                "沙盒运行时与历史版本 command-runner（可仅保留最新 1 份裁剪旧版 runner）",
+                &["ntfs_compress"],
+                "review",
+                false,
+            ),
+            SubdirSpec::new(
+                "archived_sessions",
+                "archived_sessions",
+                "已归档历史会话目录",
+                &["ntfs_compress", "safe_quarantine"],
+                "review",
+                false,
+            ),
         ]
     }
 

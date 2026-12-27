@@ -88,6 +88,8 @@ pub fn inspect_sandbox_lease(target: &Path) -> LeaseStatus {
 
 /// 在沙盒目录写入 `.diskwarden.toml` 租约文件（供 MCP `register_scratch_lease` 与 CLI `lease` 调用）
 pub fn write_sandbox_lease(dir: &Path, lease: &SandboxLease) -> std::io::Result<PathBuf> {
+    crate::foundation::executor::fast_purge::keep_plan::strict_globs(&lease.keep_globs)
+        .map_err(|e|std::io::Error::new(std::io::ErrorKind::InvalidInput,e))?;
     fs::create_dir_all(dir)?;
     let lease_path = dir.join(LEASE_FILE);
     let body = toml::to_string_pretty(lease)

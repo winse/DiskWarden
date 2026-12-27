@@ -1,5 +1,5 @@
 use crate::foundation::platform_fs::{
-    format_bytes, format_bytes_signed, format_rfc3339_local, system_path_exists_cached,
+    format_bytes, format_rfc3339_local, system_path_exists_cached,
 };
 use crate::gui::theme_icons::*;
 use crate::gui::tooltips::*;
@@ -225,14 +225,16 @@ impl DiskWardenApp {
                 }
 
                 for op in &filtered_ops {
-                    let (ok_cnt, skip_cnt, fail_cnt, _dry_cnt) = op.counts();
+                    let (_ok_cnt, skip_cnt, issue_cnt, _dry_cnt) = op.counts();
+                    let partial_cnt = op.partial_count();
+                    let fail_cnt = issue_cnt.saturating_sub(partial_cnt);
                     let total_sub_paths: usize =
                         op.items.iter().map(|i| i.affected_paths.len()).sum();
                     let can_undo = !op.dry_run
                         && op.items.iter().any(|i| {
                             matches!(
                                 i.strategy.as_str(),
-                                "ntfs_compress" | "safe_quarantine" | "relocate_junction"
+                                "ntfs_compress" | "ntfs_lzx_compress" | "safe_quarantine" | "relocate_junction"
                             ) && i.status == "success"
                                 && !i.undone
                         });
@@ -247,7 +249,7 @@ impl DiskWardenApp {
                                     .unwrap_or(false)
                         });
 
-                    let card_border = if fail_cnt > 0 {
+                    let card_border = if issue_cnt > 0 {
                         Color32::from_rgba_unmultiplied(
                             ACCENT_ROSE.r(),
                             ACCENT_ROSE.g(),
@@ -295,6 +297,9 @@ impl DiskWardenApp {
                                         ACCENT_CYAN_BG,
                                         ACCENT_CYAN_TEXT,
                                     );
+                                }
+                                if partial_cnt > 0 {
+                                    draw_pill(ui, &format!("部分完成 {partial_cnt}"), ACCENT_AMBER_BG, ACCENT_AMBER_TEXT);
                                 }
                                 if fail_cnt > 0 {
                                     draw_pill(
@@ -392,16 +397,7 @@ impl DiskWardenApp {
                                     ui.label(
                                         RichText::new(format!(
                                             "{} · {:.2}s",
-                                            if op.total_saved_disk_bytes != 0 {
-                                                format!(
-                                                    "空间 {}",
-                                                    format_bytes_signed(op.total_saved_disk_bytes)
-                                                )
-                                            } else if ok_cnt > 0 {
-                                                format!("{ok_cnt} 项完成")
-                                            } else {
-                                                format!("{} 项", op.items.len())
-                                            },
+                                            op.space_label(),
                                             op.total_duration_seconds
                                         ))
                                         .color(saved_col)

@@ -1,34 +1,24 @@
+mod archive;
+mod cursor;
+mod guard;
+mod history;
+mod lease;
+mod legacy_restore;
+mod lzx;
+mod optimize;
+mod rules;
+mod scan;
+mod skill;
+mod trash;
+mod vhdx;
+
 use crate::agent_bridge::mcp_stdio::run_mcp_stdio_server;
-use crate::agent_bridge::skill_exporter::{
-    install_skills, list_skill_targets, render_disk_guardian_skill_md, render_mcp_json_snippet,
-};
-use crate::archive::{ArchiveSearchEngine, ArchiveStore, ArchiveSyncEngine};
 use crate::config::DiskWardenConfig;
-use crate::diff_store::DiffStore;
-use crate::domains::RingRegistry;
-use crate::foundation::audit_store::AuditStore;
-use crate::foundation::executor::same_vol_trash::{
-    purge_expired_trash, purge_same_volume_trash_entry, restore_from_same_volume_trash,
-};
-use crate::foundation::executor::vhdx_compact::{
-    enable_wsl_sparse_vhd, is_wsl_sparse_vhd_enabled, request_elevated_vhdx_compact,
-    run_internal_compact_vhdx,
-};
-use crate::foundation::guard::ref_and_lease::{
-    inspect_sandbox_lease, write_sandbox_lease, LeaseStatus, KEEP_MARKER_FILE,
-};
-use crate::foundation::guardian::InAppGuardian;
-use crate::foundation::platform_fs::{format_bytes, format_rfc3339_local, list_disk_drives};
-use crate::foundation::types::{RingKind, SandboxLease};
-use crate::models::{AffectedPathDetail, DiffItem, OptimizationTarget};
-use crate::optimizer::{InPlaceOptimizer, OptimizerError};
-use crate::scanner::AssetScanner;
-use chrono::{Duration, Utc};
-use clap::{Parser, Subcommand};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use crate::foundation::guardian::{GuardianRunOptions, GuardianScanMode};
+use crate::foundation::types::RingKind;
+use crate::models::OptimizationTarget;
+use clap::{Args, Parser, Subcommand};
+use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -63,8 +53,8 @@ pub enum Commands {
         /// 仅扫描指定 AI 客户端 ID（如 codex cursor antigravity opencode workbuddy claude_code）
         #[arg(long, num_args = 0..)]
         tools: Option<Vec<String>>,
-        /// v3 五环治理扫描过滤（all / r1 / r2 / r3 / r4 / r5 / agent_state / agent_sprawl / pattern_and_caches / model_hub / container_vhdx）
-        #[arg(long, num_args = 0..)]
+        /// v3 五环治理扫描过滤（all / c1 / c2 / c3 / c4 / c5 / agent_state / agent_sprawl / pattern_and_caches / model_hub / container_vhdx，兼容 r1-r5）
+        #[arg(long, num_args = 1.., value_parser = parse_scan_ring)]
         rings: Option<Vec<String>>,
         /// 包含预留扩展工具（Windsurf / Cline）
         #[arg(long)]
@@ -72,6 +62,15 @@ pub enum Commands {
         /// 开启 Win32 Restart Manager 句柄级锁扫描
         #[arg(long)]
         deep_locks: bool,
+        /// 优先仅按历史清理目录与已知热点快扫（免全盘读目录；冷启动零历史时才回退一次全盘建库）
+        #[arg(long, alias = "fast")]
+        history_first: bool,
+        /// 严格仅扫描历史清理目录与已知热点，绝不回退全盘扫描
+        #[arg(long, conflicts_with = "history_first")]
+        history_only: bool,
+        /// 可选：优先/限定扫描目标盘符（如 C: 或 D:）
+        #[arg(long, value_parser = parse_drive)]
+        drive: Option<String>,
         /// 以 JSON 格式输出完整盘点报告
         #[arg(long)]
         json: bool,
@@ -85,20 +84,29 @@ pub enum Commands {
 
     /// 应用内纯绿色守护引擎（不写注册表/计划任务）：支持单次巡检或前台水位哨兵循环
     Guard {
-        /// 仅执行一次受自动直清 (L0) 契约约束的巡检后退出
-        #[arg(long)]
+        /// 按已保存的清理授权运行一次。默认只监测，传 --dry-run 可预览。
+        #[arg(long, conflicts_with_all = ["daemon", "status"])]
         once: bool,
-        /// 限定巡检的治理环（如 r1 / r2 / r3 / r4）
-        #[arg(long, num_args = 0..)]
+        /// 限定巡检的治理环（all / c1 / c2 / c3 / c4，兼容 r1-r4）
+        #[arg(long, num_args = 1.., value_parser = guard::parse_ring)]
         rings: Option<Vec<String>>,
         /// 保留兼容参数（当前守护默认仅自动直清 L0，手动与保护项均不自动处理）
         #[arg(long)]
         l0_only: bool,
-        /// 前台持续运行 60s 水位哨兵 + 定时巡检循环（Ctrl+C 即停，零系统残留）
+        /// 严格仅按历史清理目录与到期暂存处理，绝不回退全盘扫描
+        #[arg(long, conflicts_with = "full_scan")]
+        history_only: bool,
+        /// 强制执行轻量 L0 全量探索扫描（默认采用历史优先策略，免全盘扫）
+        #[arg(long)]
+        full_scan: bool,
+        /// 可选：优先清理指定盘符（如 C:）的历史热点目录
+        #[arg(long, value_parser = parse_drive)]
+        drive: Option<String>,
+        /// 前台持续监测与定时巡检（Ctrl+C 即停）。--dry-run 对每一轮有效，--json 输出逐行 JSON。
         #[arg(long)]
         daemon: bool,
         /// 查看近期守护运行审计记录与当前水位
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["daemon", "dry_run", "history_only", "full_scan", "rings", "drive", "l0_only"])]
         status: bool,
         /// 演练模式，不删除或移动任何文件
         #[arg(long)]
@@ -120,13 +128,13 @@ pub enum Commands {
         cmd: LeaseCommands,
     },
 
-    /// 管理各盘同盘暂存备份站 (.diskwarden-trash)：列表 / 1 秒撤销还原 / 销毁
+    /// 管理暂存记录和备份，支持列出、恢复和销毁
     Trash {
         #[command(subcommand)]
         cmd: TrashCommands,
     },
 
-    /// 启动标准 JSON-RPC 2.0 over stdio MCP Server（供 Codex / Claude Code / Cursor / Antigravity 调用）
+    /// 启动标准 JSON-RPC 2.0 over stdio MCP Server（供 Codex / Claude Code / Cursor / Antigravity / OpenCode / WorkBuddy 调用）
     Mcp,
 
     /// 导出或一键安装 DiskWarden Skill 与 MCP 配置到本机 AI 工具
@@ -139,6 +147,46 @@ pub enum Commands {
     Vhdx {
         #[command(subcommand)]
         cmd: VhdxCommands,
+    },
+
+    /// 备份并重建 Cursor 数据库。会移除部分历史键并影响旧聊天，请先演练。
+    #[command(name = "cursor-prune-db")]
+    CursorPruneDb {
+        /// 可选：指定 state.vscdb 路径（默认自动定位 Cursor User/globalStorage/state.vscdb）
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// 原库备份目录。显式指定时备份不自动过期，留空则沿用同盘暂存保留期。
+        #[arg(long)]
+        backup_dir: Option<PathBuf>,
+        /// 演练模式（评估数据库变化并记录演练审计，不替换原库）
+        #[arg(long)]
+        dry_run: bool,
+        /// 以 JSON 格式输出结果
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 使用 NTFS LZX 压缩冷文件，可用 --undo 解压，节省量取决于文件内容
+    #[command(name = "lzx-compress")]
+    LzxCompress {
+        /// 目标目录或文件路径（默认指向 ~/.grok/agent-host-daemon/sessions）
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// 冷文件判定天数（默认 7 天；超过此天数用 LZX，近期活跃文件仅在 --compress-active 时用常规 LZNT1）
+        #[arg(long, default_value_t = 7)]
+        min_age_days: u64,
+        /// 是否同时对未满天数的活跃非 WAL 文件执行常规 LZNT1 压缩（默认关闭，仅压缩冷文件）
+        #[arg(long)]
+        compress_active: bool,
+        /// 一键解压还原目标路径下的所有 LZX 与 LZNT1 压缩文件
+        #[arg(long)]
+        undo: bool,
+        /// 演练模式，不修改磁盘文件
+        #[arg(long)]
+        dry_run: bool,
+        /// 以 JSON 格式输出结果
+        #[arg(long)]
+        json: bool,
     },
 
     /// 内部保留命令：按需单次 UAC 提权执行 .vhdx 紧缩子进程
@@ -182,13 +230,19 @@ pub enum Commands {
         dry_run: bool,
     },
 
-    /// 查看优化前后对比历史记录（支持按 --id 查看单条完整详情）
+    /// 查看优化前后对比历史记录（支持按 --id 查看单条完整详情，或 --hotspots 查看历史清理热点目录）
     History {
         #[arg(long, default_value_t = 20)]
         limit: usize,
         /// 指定单条操作 ID 查看完整详情 JSON
         #[arg(long)]
         id: Option<String>,
+        /// 查看按优先级排序的历史清理热点目录索引（用于下一次免全盘扫极速腾空间）
+        #[arg(long)]
+        hotspots: bool,
+        /// 可选：配合 --hotspots 优先排列指定盘符（如 C:）
+        #[arg(long)]
+        drive: Option<String>,
     },
 
     /// 高压缩归档同步、浏览与跨工具全文检索
@@ -198,10 +252,147 @@ pub enum Commands {
     },
 }
 
+#[derive(Args, Debug, Clone)]
+pub struct RuleSpecCliArgs {
+    /// 可选：直接通过 JSON 字符串传入完整规则定义（字段与 MCP add_cleanup_rule 完全一致）
+    #[arg(long)]
+    pub json_spec: Option<String>,
+    /// 可选：从 JSON 文件读取规则定义
+    #[arg(long)]
+    pub from_file: Option<PathBuf>,
+    /// 规则类别：custom / temp / retain / workspace_artifact / sandbox_root / extra_workspace_root / protected_glob
+    #[arg(long)]
+    pub category: Option<String>,
+    /// 可选唯一规则 ID（留空自动生成）
+    #[arg(long)]
+    pub id: Option<String>,
+    /// 规则易读名称
+    #[arg(long)]
+    pub name: Option<String>,
+    /// 规则描述说明
+    #[arg(long)]
+    pub description: Option<String>,
+    /// 来源 Agent 标识（如 codex / antigravity / opencode / claude_code / cursor）
+    #[arg(long, alias = "owner")]
+    pub agent: Option<String>,
+    /// [custom] 目标扫描绝对目录路径
+    #[arg(long)]
+    pub root_dir: Option<String>,
+    /// [sandbox_root / extra_workspace_root / custom别名] 目标绝对路径
+    #[arg(long)]
+    pub path: Option<String>,
+    /// [custom / temp] 文件/目录匹配 Glob（可重复传入多次，如 --glob "*.log" --glob "tmp-*"）
+    #[arg(long = "glob")]
+    pub globs: Vec<String>,
+    /// 冷却保护小时数（L0 强制 >= 1）
+    #[arg(long)]
+    pub min_age_hours: Option<u64>,
+    /// [custom / retain / temp] 保留最新 N 项（必须 >= 1）
+    #[arg(long)]
+    pub keep_latest_n: Option<usize>,
+    /// 恢复成本等级：L0（自动直清） / L2（手动处理，默认） / L3（核心保护）
+    #[arg(long, alias = "restore-cost")]
+    pub tier: Option<String>,
+    /// 推荐清理策略：same_volume_trash / fast_purge / retain_latest_n / manual_only
+    #[arg(long)]
+    pub action: Option<String>,
+    /// [temp / custom] 关联可能占用临时或缓存文件的进程名提示（可重复传入）
+    #[arg(long = "lock-hint")]
+    pub lock_hints: Vec<String>,
+    /// [retain] 工程内目标相对子目录（如 .dart_tool/flutter_build）
+    #[arg(long)]
+    pub target_rel_suffix: Option<String>,
+    /// [retain / custom] 仅淘汰 32 位十六进制构建哈希目录
+    #[arg(long)]
+    pub hash_dirs_only: bool,
+    /// [retain / custom] 保留文件名或相对规则根目录的路径 Glob（如 dist/*.zip，可重复传入）
+    #[arg(long = "keep-glob")]
+    pub keep_file_globs: Vec<String>,
+    /// [workspace_artifact] 子类型：subdir_pattern / rel_path / kondo_build_dir
+    #[arg(long)]
+    pub kind: Option<String>,
+    /// [workspace_artifact:subdir_pattern] 工程内父目录相对路径
+    #[arg(long)]
+    pub parent_dir: Option<String>,
+    /// [workspace_artifact:subdir_pattern] 父目录下匹配子项 Glob（可重复传入）
+    #[arg(long = "entry-glob-item")]
+    pub entry_globs: Vec<String>,
+    /// [workspace_artifact:rel_path / kondo_build_dir] 工程内目标相对路径
+    #[arg(long)]
+    pub rel_path: Option<String>,
+    /// [workspace_artifact] 工程特征标志文件（可重复传入，如 --marker Cargo.toml）
+    #[arg(long = "marker")]
+    pub marker_files: Vec<String>,
+    /// [sandbox_root] 可选：匹配根目录一级子目录的通配符（如 experiment-*）
+    #[arg(long)]
+    pub entry_glob: Option<String>,
+    /// [sandbox_root] 分桶深度（1 或 2）
+    #[arg(long)]
+    pub bucket_depth: Option<usize>,
+    /// [extra_workspace_root / protected_glob] 目标值或保护通配模式
+    #[arg(long, alias = "pattern")]
+    pub value: Option<String>,
+    /// 新增后默认设为停用状态
+    #[arg(long)]
+    pub disabled: bool,
+    /// 若同 ID 规则已存在，允许覆盖更新
+    #[arg(long)]
+    pub overwrite: bool,
+    /// 演练模式：仅校验并试扫预览，不写入 rules.toml
+    #[arg(long)]
+    pub dry_run: bool,
+    /// 以 JSON 格式输出完整结果
+    #[arg(long)]
+    pub json: bool,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum RulesCommands {
-    /// 列出当前生效的所有内置与自定义规则
+    /// 列出当前生效的所有内置与自定义规则（支持按类别与启用状态过滤）
     List {
+        /// 可选按类别过滤：all / custom / temp / retain / workspace_artifact / sandbox_root / extra_workspace_root / protected_glob
+        #[arg(long)]
+        category: Option<String>,
+        /// 仅显示已启用的规则
+        #[arg(long)]
+        enabled_only: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 新增或更新一条清理/裁剪/沙盒/工程根/永久保护规则（带安全风控校验与审计落库）
+    Add(RuleSpecCliArgs),
+    /// 校验并只读试扫一条规则的命中范围，绝不写入 rules.toml 或删除文件
+    Preview(RuleSpecCliArgs),
+    /// 启用指定 ID 的规则
+    Enable {
+        id: String,
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long, alias = "owner")]
+        agent: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 停用指定 ID 的规则
+    Disable {
+        id: String,
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long, alias = "owner")]
+        agent: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 移除一条规则（按 id，或对 extra_workspace_root / protected_glob 按原值移除）
+    Remove {
+        id: String,
+        #[arg(long)]
+        category: Option<String>,
+        /// 允许删除内置规则（默认受保护拒绝，推荐优先使用 disable）
+        #[arg(long)]
+        allow_builtin: bool,
+        #[arg(long, alias = "owner")]
+        agent: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -212,6 +403,12 @@ pub enum RulesCommands {
     },
     /// 打印 rules.toml 与 guardian.toml 路径
     Path,
+    /// 预览旧版个人路径和临时文件规则。导入后保持停用，已有同 ID 规则不变。
+    ImportLegacyExamples {
+        /// 将预览中列出的规则合并到 rules.toml
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -247,13 +444,21 @@ pub enum LeaseCommands {
 pub enum TrashCommands {
     /// 列出各盘 .diskwarden-trash 中的暂存记录
     List {
+        /// 重新发现后来上线的卷上的孤立暂存清单，只登记待核对记录。
+        #[arg(long)]
+        rediscover: bool,
         #[arg(long)]
         all: bool,
         #[arg(long)]
         json: bool,
     },
-    /// 1 秒原路撤销还原同盘暂存项
-    Restore { trash_id: String },
+    /// 按暂存 ID 请求还原。若原路径存在冲突，请先核对双方内容。
+    Restore {
+        trash_id: String,
+        /// 将可核验的 Cursor 备份或旧版待核对项复制到新路径。旧版另存要求父目录已存在。
+        #[arg(long)]
+        to: Option<PathBuf>,
+    },
     /// 永久销毁单条同盘暂存项
     Purge { trash_id: String },
     /// 清理所有已超过后悔期的暂存项
@@ -270,7 +475,7 @@ pub enum SkillCommands {
         #[arg(long)]
         json: bool,
     },
-    /// 一键安装 Disk Guardian Skill 到 Codex / Claude Code / Antigravity / Cursor / WorkBuddy
+    /// 一键安装 DiskWarden Skill 与 MCP 到 Codex / Antigravity / OpenCode / Claude Code / Cursor / WorkBuddy
     Install {
         #[arg(long, num_args = 0..)]
         targets: Option<Vec<String>>,
@@ -344,12 +549,24 @@ pub enum ArchiveCommands {
     },
 }
 
-pub fn build_config(cli: &Cli) -> DiskWardenConfig {
-    let mut cfg = DiskWardenConfig::default();
-    if let Some(d) = &cli.data_dir {
-        cfg.data_dir = d.clone();
-        cfg.ensure_data_dir();
+fn parse_scan_ring(raw: &str) -> Result<String, String> {
+    if raw.eq_ignore_ascii_case("all") || RingKind::from_code(raw).is_some() {
+        Ok(raw.to_owned())
+    } else {
+        Err(format!("无法识别治理环 {raw}，请使用 all 或 c1 至 c5"))
     }
+}
+
+fn parse_drive(raw: &str) -> Result<String, String> {
+    match raw.trim().as_bytes() {
+        [letter] | [letter, b':'] | [letter, b':', b'\\' | b'/'] if letter.is_ascii_alphabetic() =>
+            Ok(format!("{}:", letter.to_ascii_uppercase() as char)),
+        _ => Err(format!("无效盘符 {raw}，请使用 C: 这样的盘符")),
+    }
+}
+
+pub fn build_config(cli: &Cli) -> DiskWardenConfig {
+    let mut cfg = cli.data_dir.clone().map(DiskWardenConfig::with_data_dir).unwrap_or_default();
     if let Some(q) = &cli.quarantine_dir {
         cfg.quarantine_dir = Some(q.clone());
     }
@@ -370,740 +587,87 @@ pub fn run_cli(cli: Cli) -> i32 {
 
     match cmd {
         Commands::Gui => crate::gui::run_gui(cfg),
-
         Commands::Mcp => run_mcp_stdio_server(cfg),
-
-        Commands::InternalCompactVhdx { vhdx, result_file } => {
-            let res = run_internal_compact_vhdx(&vhdx, result_file.as_deref());
-            if res.success { 0 } else { 1 }
-        }
-
-        Commands::Drives { json } => {
-            let gcfg = cfg.load_guardian_config();
-            let drives: Vec<_> = list_disk_drives()
-                .iter()
-                .map(|d| {
-                    crate::foundation::types::DriveWatermarkStatus::from_drive(
-                        d,
-                        gcfg.warning_free_gb,
-                        gcfg.critical_free_gb,
-                    )
-                })
-                .collect();
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&drives).unwrap_or_else(|_| "[]".into())
-                );
-            } else {
-                println!("=== DiskWarden v3 本机磁盘分区余量与水位 ===");
-                for d in drives {
-                    println!(
-                        "  {:<4} 总计 {:>10} | 可用 {:>10} | 已用 {:>5.1}% | [{}]",
-                        d.drive,
-                        format_bytes(d.total_bytes),
-                        format_bytes(d.free_bytes),
-                        d.used_percent,
-                        d.level.label()
-                    );
-                }
-            }
-            0
-        }
-
+        Commands::InternalCompactVhdx { vhdx, result_file } => vhdx::internal_compact(
+            vhdx,
+            result_file,
+        ),
+        Commands::CursorPruneDb {
+            db,
+            backup_dir,
+            dry_run,
+            json,
+        } => cursor::run(cfg, db, backup_dir, dry_run, json),
+        Commands::LzxCompress {
+            path,
+            min_age_days,
+            compress_active,
+            undo,
+            dry_run,
+            json,
+        } => lzx::run(cfg, path, min_age_days, compress_active, undo, dry_run, json),
+        Commands::Drives { json } => scan::drives(cfg, json),
         Commands::Scan {
             tools,
             rings,
             include_optional,
             deep_locks,
+            history_first,
+            history_only,
+            drive,
             json,
-        } => {
-            if let Some(ring_args) = rings {
-                let parsed: Vec<RingKind> = if ring_args.is_empty()
-                    || ring_args.iter().any(|s| s.eq_ignore_ascii_case("all"))
-                {
-                    Vec::new()
-                } else {
-                    ring_args
-                        .iter()
-                        .filter_map(|s| RingKind::from_code(s))
-                        .collect()
-                };
-                let rules = cfg.load_rules();
-                let gcfg = cfg.load_guardian_config();
-                let registry = RingRegistry::default_all(include_optional);
-                let report = registry.scan_rings(
-                    &cfg,
-                    &rules,
-                    &gcfg,
-                    if parsed.is_empty() {
-                        None
-                    } else {
-                        Some(&parsed)
-                    },
-                    deep_locks,
-                );
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
-                    );
-                    return 0;
-                }
-                print_v3_report(&report);
-                return 0;
-            }
-
-            // 向后兼容 v2 AI 客户端盘点输出
-            let scanner = AssetScanner::new(cfg);
-            let report = scanner.scan_all(tools.as_deref(), include_optional, |_, _| {});
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
-                );
-                return 0;
-            }
-            print_v2_report(&report);
-            0
-        }
-
+        } => scan::run(
+            cfg,
+            scan::Options {
+                tools,
+                rings,
+                include_optional,
+                deep_locks,
+                history_first,
+                history_only,
+                drive,
+                json,
+            },
+        ),
         Commands::Guard {
             once,
             rings,
             l0_only,
+            history_only,
+            full_scan,
+            drive,
             daemon,
             status,
             dry_run,
             json,
         } => {
-            let rules = cfg.load_rules();
-            let gcfg = cfg.load_guardian_config();
-            let guardian = InAppGuardian::new(cfg.clone(), rules, gcfg);
-            let audit = AuditStore::new(cfg.history_db_path());
-
-            if status {
-                let drives = guardian.poll_drive_watermarks();
-                let runs = audit.list_guardian_runs(10);
-                let total_freed = audit.total_guardian_freed_bytes();
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "drives": drives,
-                            "total_freed_bytes": total_freed,
-                            "recent_runs": runs,
-                        }))
-                        .unwrap_or_else(|_| "{}".into())
-                    );
-                } else {
-                    println!(
-                        "=== DiskWarden 应用内守护状态 (累计静默释放 {}) ===",
-                        format_bytes(total_freed)
-                    );
-                    for d in drives {
-                        println!(
-                            "  {} 可用 {} ({:.1}% 已用) [{}]",
-                            d.drive,
-                            format_bytes(d.free_bytes),
-                            d.used_percent,
-                            d.level.label()
-                        );
-                    }
-                    println!("\n近期守护巡检记录:");
-                    for r in runs {
-                        let op_tag = r
-                            .operation_id
-                            .as_deref()
-                            .map(|id| format!(" [op: {id}]"))
-                            .unwrap_or_default();
-                        println!(
-                            "  - {} | {}{}",
-                            format_rfc3339_local(&r.started_at),
-                            r.summary,
-                            op_tag
-                        );
-                    }
+            let _ = (once, l0_only);
+            let rings = match guard::ring_filter(rings.as_deref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
                 }
-                return 0;
-            }
-
-            if daemon {
-                println!(
-                    "DiskWarden 应用内水位守护已启动（每 {}s 轮询磁盘水位，每 {} 分钟定时巡检，纯绿色无注册表驻留，按 Ctrl+C 停止）...",
-                    guardian.guardian_cfg.watermark_poll_seconds,
-                    guardian.guardian_cfg.sweep_interval_minutes
-                );
-                let stop = Arc::new(AtomicBool::new(false));
-                let handle = guardian.spawn_background(stop, |ev| {
-                    if !ev.low_watermark_drives.is_empty() {
-                        println!(
-                            "[低水位告警] {}",
-                            ev.low_watermark_drives.join(", ")
-                        );
-                    }
-                    if let Some(rec) = ev.run_record {
-                        println!("[守护执行] {}", rec.summary);
-                    }
-                });
-                let _ = handle.join();
-                return 0;
-            }
-
-            // 默认或 --once：执行一次受控巡检
-            let _ = once;
-            let ring_list: Vec<RingKind> = rings
-                .as_deref()
-                .map(|rs| {
-                    rs.iter()
-                        .filter_map(|s| RingKind::from_code(s))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let rec = if ring_list.is_empty() && !l0_only {
-                guardian.run_once("manual", dry_run)
-            } else {
-                let effective_rings = if ring_list.is_empty() {
-                    vec![
-                        RingKind::AgentState,
-                        RingKind::AgentSprawl,
-                        RingKind::PatternAndCaches,
-                        RingKind::ModelHub,
-                    ]
-                } else {
-                    ring_list
-                };
-                guardian.run_once_filtered("manual", dry_run, &effective_rings, l0_only)
             };
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&rec).unwrap_or_else(|_| "{}".into())
-                );
-            } else {
-                println!("=== DiskWarden 守护巡检完成 ===");
-                println!("{}", rec.summary);
-            }
-            0
+            let options = GuardianRunOptions {
+                dry_run,
+                rings,
+                mode: if full_scan {
+                    GuardianScanMode::ForceFullScan
+                } else if history_only {
+                    GuardianScanMode::HistoryOnly
+                } else {
+                    GuardianScanMode::HistoryFirst
+                },
+                preferred_drives: drive.into_iter().collect(),
+            };
+            guard::run(cfg, options, daemon, status, json)
         }
-
-        Commands::Rules { cmd } => match cmd {
-            RulesCommands::List { json } => {
-                let rules = cfg.load_rules();
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&rules).unwrap_or_else(|_| "{}".into())
-                    );
-                } else {
-                    println!("=== DiskWarden 规则库 ({}) ===", cfg.rules_path().display());
-                    println!(
-                        "TEMP 规则: {} 条 | 保留最新 N 项规则: {} 条 | 工程产物规则: {} 条 | 沙盒根: {} 个 | 自定义规则: {} 条",
-                        rules.temp_rules.len(),
-                        rules.retain_rules.len(),
-                        rules.workspace_artifact_rules.len(),
-                        rules.sandbox_roots.len(),
-                        rules.custom_rules.len()
-                    );
-                    for r in &rules.temp_rules {
-                        println!(
-                            "  [TEMP][{}][{}] {} ({:?}, 冷却 {}h)",
-                            if r.enabled { "ON" } else { "OFF" },
-                            r.restore_cost,
-                            r.name,
-                            r.globs,
-                            r.min_age_hours
-                        );
-                    }
-                    for r in &rules.retain_rules {
-                        println!(
-                            "  [RETAIN][{}][{}] {} ({} -> 保留最新 {})",
-                            if r.enabled { "ON" } else { "OFF" },
-                            r.restore_cost,
-                            r.name,
-                            r.target_rel_suffix,
-                            r.keep_latest_n
-                        );
-                    }
-                    for r in &rules.sandbox_roots {
-                        println!(
-                            "  [SANDBOX][{}] {} -> {} (depth={})",
-                            if r.enabled { "ON" } else { "OFF" },
-                            r.name,
-                            r.path,
-                            r.bucket_depth
-                        );
-                    }
-                }
-                0
-            }
-            RulesCommands::Export { force } => {
-                let audit = AuditStore::new(cfg.history_db_path());
-                match cfg.export_builtin_rules(force) {
-                    Ok(p) => {
-                        let summary = format!("已导出内置规则库到 {}", p.display());
-                        let _ = audit.record_config_save(
-                            "config_change",
-                            "export_builtin_rules",
-                            "CLI 导出内置规则库 (rules.toml)",
-                            &p,
-                            &summary,
-                            &format!("force={force} · 写入路径 {}", p.display()),
-                            true,
-                        );
-                        println!("{summary}");
-                        0
-                    }
-                    Err(e) => {
-                        let _ = audit.record_config_save(
-                            "config_change",
-                            "export_builtin_rules",
-                            "CLI 导出内置规则库（失败）",
-                            &cfg.rules_path(),
-                            &format!("导出规则库失败: {e}"),
-                            &e.to_string(),
-                            false,
-                        );
-                        eprintln!("导出规则库失败: {e}");
-                        1
-                    }
-                }
-            }
-            RulesCommands::Path => {
-                println!("rules.toml    : {}", cfg.rules_path().display());
-                println!("guardian.toml : {}", cfg.guardian_config_path().display());
-                0
-            }
-        },
-
-        Commands::Lease { cmd } => match cmd {
-            LeaseCommands::Register {
-                path,
-                owner,
-                purpose,
-                ttl_hours,
-                keep_globs,
-                on_expire,
-            } => {
-                let now = Utc::now();
-                let lease = SandboxLease {
-                    schema_version: 1,
-                    owner,
-                    purpose,
-                    created_at: now.to_rfc3339(),
-                    expires_at: (now + Duration::hours(ttl_hours.clamp(1, 720))).to_rfc3339(),
-                    on_expire,
-                    keep_globs,
-                };
-                let audit = AuditStore::new(cfg.history_db_path());
-                match write_sandbox_lease(&path, &lease) {
-                    Ok(fp) => {
-                        let detail = format!(
-                            "owner={}, purpose={}, ttl={}h, expires={}, keep={:?}",
-                            lease.owner, lease.purpose, ttl_hours, lease.expires_at, lease.keep_globs
-                        );
-                        let _ = audit.record_lease_action(
-                            "cli",
-                            "register_sandbox_lease",
-                            "CLI 登记沙盒租约 (.diskwarden.toml)",
-                            &path,
-                            &fp,
-                            &format!("已登记沙盒租约：{}", fp.display()),
-                            &detail,
-                            true,
-                        );
-                        println!("已登记沙盒租约: {}", fp.display());
-                        println!("{}", serde_json::to_string_pretty(&lease).unwrap_or_default());
-                        0
-                    }
-                    Err(e) => {
-                        let _ = audit.record_lease_action(
-                            "cli",
-                            "register_sandbox_lease",
-                            "CLI 登记沙盒租约（失败）",
-                            &path,
-                            &path.join(".diskwarden.toml"),
-                            &format!("登记沙盒租约失败: {e}"),
-                            &e.to_string(),
-                            false,
-                        );
-                        eprintln!("登记沙盒租约失败: {e}");
-                        1
-                    }
-                }
-            }
-            LeaseCommands::Inspect { path } => {
-                let keep = path.join(KEEP_MARKER_FILE).exists();
-                match inspect_sandbox_lease(&path) {
-                    LeaseStatus::None => {
-                        println!(
-                            "路径 {} 无 .diskwarden.toml 租约 (永久保护标记 .diskwardenkeep: {})",
-                            path.display(),
-                            if keep { "存在" } else { "无" }
-                        );
-                    }
-                    LeaseStatus::Active {
-                        lease,
-                        remaining_hours,
-                        file_path,
-                    } => {
-                        println!(
-                            "有效租约 ({})：owner={}, purpose={}, 剩余 {:.1}h, keep_globs={:?}",
-                            file_path.display(),
-                            lease.owner,
-                            lease.purpose,
-                            remaining_hours,
-                            lease.keep_globs
-                        );
-                    }
-                    LeaseStatus::Expired {
-                        lease,
-                        overdue_hours,
-                        file_path,
-                    } => {
-                        println!(
-                            "已过期租约 ({})：owner={}, purpose={}, 已过期 {:.1}h (已转入手动处理，建议暂存备份，保留 {:?})",
-                            file_path.display(),
-                            lease.owner,
-                            lease.purpose,
-                            overdue_hours,
-                            lease.keep_globs
-                        );
-                    }
-                }
-                0
-            }
-            LeaseCommands::Keep { path } => {
-                let audit = AuditStore::new(cfg.history_db_path());
-                let marker = path.join(KEEP_MARKER_FILE);
-                if let Err(e) = fs::create_dir_all(&path).and_then(|_| {
-                    fs::write(
-                        &marker,
-                        format!("# Protected by DiskWarden on {}\n", Utc::now().to_rfc3339()),
-                    )
-                }) {
-                    let _ = audit.record_lease_action(
-                        "cli",
-                        "mark_keep_protected",
-                        "CLI 写入永久保护哨兵（失败）",
-                        &path,
-                        &marker,
-                        &format!("写入保护标记失败: {e}"),
-                        &e.to_string(),
-                        false,
-                    );
-                    eprintln!("写入保护标记失败: {e}");
-                    return 1;
-                }
-                let _ = audit.record_lease_action(
-                    "cli",
-                    "mark_keep_protected",
-                    "CLI 写入永久保护哨兵 (.diskwardenkeep)",
-                    &path,
-                    &marker,
-                    &format!("已写入永久保护哨兵: {}", marker.display()),
-                    "目录将永久视为 L3 核心保护，拒绝自动清理",
-                    true,
-                );
-                println!("已写入永久保护哨兵: {}", marker.display());
-                0
-            }
-        },
-
-        Commands::Trash { cmd } => {
-            let audit = AuditStore::new(cfg.history_db_path());
-            match cmd {
-                TrashCommands::List { all, json } => {
-                    let entries = audit.list_trash_entries(!all, 200);
-                    if json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".into())
-                        );
-                    } else if entries.is_empty() {
-                        println!("同盘 .diskwarden-trash 暂存备份区为空。");
-                    } else {
-                        println!("=== 同盘暂存备份站 (.diskwarden-trash) ===");
-                        for e in entries {
-                            println!(
-                                "  [{}] {} | {} | {} | 到期 {} | 原路径 {}",
-                                e.status,
-                                e.id,
-                                e.name,
-                                format_bytes(e.disk_bytes),
-                                e.expires_at,
-                                e.original_path
-                            );
-                        }
-                    }
-                    0
-                }
-                TrashCommands::Restore { trash_id } => {
-                    match restore_from_same_volume_trash(&trash_id, &audit) {
-                        Ok(rec) => {
-                            println!("已 1 秒原路还原 {} -> {}", rec.id, rec.original_path);
-                            0
-                        }
-                        Err(e) => {
-                            eprintln!("还原失败: {e}");
-                            1
-                        }
-                    }
-                }
-                TrashCommands::Purge { trash_id } => {
-                    match purge_same_volume_trash_entry(&trash_id, &audit) {
-                        Ok((rec, bytes)) => {
-                            println!(
-                                "已永久销毁暂存项 {} ({} · 释放 {})",
-                                rec.id,
-                                rec.name,
-                                format_bytes(bytes)
-                            );
-                            0
-                        }
-                        Err(e) => {
-                            eprintln!("销毁失败: {e}");
-                            1
-                        }
-                    }
-                }
-                TrashCommands::PurgeExpired { dry_run } => {
-                    let (cnt, freed, errs) = purge_expired_trash(&audit, dry_run);
-                    println!(
-                        "{}清理到期暂存项 {} 条，释放 {}",
-                        if dry_run { "[演练] " } else { "" },
-                        cnt,
-                        format_bytes(freed)
-                    );
-                    for err in errs {
-                        eprintln!("  警告: {err}");
-                    }
-                    0
-                }
-            }
-        }
-
-        Commands::Skill { cmd } => match cmd {
-            SkillCommands::List { json } => {
-                let list = list_skill_targets();
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into())
-                    );
-                } else {
-                    println!("=== 本机 AI 客户端 Disk Guardian Skill / MCP 状态 ===");
-                    for t in list {
-                        println!(
-                            "  {:<12} Skill: {:<6} | MCP: {:<6} | {}",
-                            t.display_name,
-                            if t.installed { "已安装" } else { "未安装" },
-                            if t.mcp_configured { "已配置" } else { "未配置" },
-                            t.skill_file.display()
-                        );
-                    }
-                }
-                0
-            }
-            SkillCommands::Install {
-                targets,
-                with_mcp,
-                json,
-            } => {
-                let res = install_skills(targets.as_deref(), with_mcp, None);
-                let audit = AuditStore::new(cfg.history_db_path());
-                let _ = audit.record_skill_install("config_change", with_mcp, &res);
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&res).unwrap_or_else(|_| "[]".into())
-                    );
-                } else {
-                    for r in res {
-                        println!("  [{}] {}", r.display_name, r.message);
-                    }
-                }
-                0
-            }
-            SkillCommands::Print => {
-                let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("diskwarden.exe"));
-                println!("{}", render_disk_guardian_skill_md(&exe));
-                println!("\n=== 通用 MCP JSON 配置片段 ===\n{}", render_mcp_json_snippet(&exe));
-                0
-            }
-        },
-
-        Commands::Vhdx { cmd } => match cmd {
-            VhdxCommands::List { json } => {
-                let rules = cfg.load_rules();
-                let gcfg = cfg.load_guardian_config();
-                let registry = RingRegistry::default_all(false);
-                let report = registry.scan_rings(
-                    &cfg,
-                    &rules,
-                    &gcfg,
-                    Some(&[RingKind::ContainerVhdx]),
-                    false,
-                );
-                let (sparse_on, wslcfg) = is_wsl_sparse_vhd_enabled();
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "sparse_vhd_enabled": sparse_on,
-                            "wslconfig_path": wslcfg,
-                            "nodes": report.nodes,
-                        }))
-                        .unwrap_or_else(|_| "{}".into())
-                    );
-                } else {
-                    println!(
-                        "=== WSL2 / Docker 容器与 .vhdx 虚拟磁盘诊断 (.wslconfig sparseVhd={}) ===",
-                        sparse_on
-                    );
-                    for n in &report.nodes {
-                        println!(
-                            "  - {} | 物理 {} | 可回收 {} | {}",
-                            n.name,
-                            format_bytes(n.disk_bytes),
-                            format_bytes(n.reclaimable_bytes),
-                            n.path
-                        );
-                        println!("      {}", n.notes);
-                    }
-                }
-                0
-            }
-            VhdxCommands::Compact { vhdx, dry_run } => {
-                let audit = AuditStore::new(cfg.history_db_path());
-                match request_elevated_vhdx_compact(&vhdx, dry_run) {
-                    Ok(res) => {
-                        let status = if dry_run {
-                            "dry_run"
-                        } else if res.success {
-                            "success"
-                        } else {
-                            "failed"
-                        };
-                        let item = DiffItem {
-                            path: res.vhdx_path.clone(),
-                            tool_id: "wsl_vhdx".into(),
-                            strategy: "vhdx_compact_elevated".into(),
-                            reversible: false,
-                            status: status.into(),
-                            before_logical_bytes: res.before_bytes,
-                            before_disk_bytes: res.before_bytes,
-                            after_logical_bytes: res.after_bytes,
-                            after_disk_bytes: res.after_bytes,
-                            saved_disk_bytes: res.saved_bytes,
-                            saved_percent: if res.before_bytes > 0 {
-                                ((res.saved_bytes as f64 / res.before_bytes as f64) * 10000.0)
-                                    .round()
-                                    / 100.0
-                            } else {
-                                0.0
-                            },
-                            compression_ratio: 1.0,
-                            duration_seconds: res.duration_seconds,
-                            message: res.message.clone(),
-                            item_name: vhdx
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| res.vhdx_path.clone()),
-                            ring: RingKind::ContainerVhdx.code().into(),
-                            affected_paths: vec![AffectedPathDetail {
-                                path: res.vhdx_path.clone(),
-                                outcome: if dry_run {
-                                    "dry_run"
-                                } else if res.success {
-                                    "updated"
-                                } else {
-                                    "failed"
-                                }
-                                .into(),
-                                bytes: res.before_bytes,
-                                target_path: None,
-                                note: format!("方式: {} · {}", res.method, res.message),
-                            }],
-                            ..Default::default()
-                        };
-                        let _ = audit.record_event(
-                            "cli",
-                            "cli:vhdx_compact",
-                            if dry_run {
-                                "CLI VHDX 紧缩 (演练)"
-                            } else {
-                                "CLI VHDX 按需 UAC 紧缩"
-                            },
-                            &res.message,
-                            dry_run,
-                            res.duration_seconds,
-                            vec![item],
-                            None,
-                            None,
-                        );
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into())
-                        );
-                        if res.success { 0 } else { 1 }
-                    }
-                    Err(e) => {
-                        let item = DiffItem {
-                            path: vhdx.to_string_lossy().into_owned(),
-                            tool_id: "wsl_vhdx".into(),
-                            strategy: "vhdx_compact_elevated".into(),
-                            reversible: false,
-                            status: "failed".into(),
-                            message: e.clone(),
-                            item_name: vhdx
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| vhdx.display().to_string()),
-                            ring: RingKind::ContainerVhdx.code().into(),
-                            affected_paths: vec![AffectedPathDetail {
-                                path: vhdx.to_string_lossy().into_owned(),
-                                outcome: "failed".into(),
-                                bytes: 0,
-                                target_path: None,
-                                note: e.clone(),
-                            }],
-                            ..Default::default()
-                        };
-                        let _ = audit.record_event(
-                            "cli",
-                            "cli:vhdx_compact",
-                            "CLI VHDX 按需 UAC 紧缩（失败）",
-                            &e,
-                            dry_run,
-                            0.0,
-                            vec![item],
-                            None,
-                            None,
-                        );
-                        eprintln!("VHDX 紧缩失败: {e}");
-                        1
-                    }
-                }
-            }
-            VhdxCommands::EnableSparse => {
-                let audit = AuditStore::new(cfg.history_db_path());
-                let (_, cfg_path) = is_wsl_sparse_vhd_enabled();
-                let res = enable_wsl_sparse_vhd();
-                let _ = audit.record_wsl_sparse_enable("config_change", &cfg_path, &res);
-                match res {
-                    Ok(msg) => {
-                        println!("{msg}");
-                        0
-                    }
-                    Err(e) => {
-                        eprintln!("开启 sparseVhd 失败: {e}");
-                        1
-                    }
-                }
-            }
-        },
-
+        Commands::Rules { cmd } => rules::run(cfg, cmd),
+        Commands::Lease { cmd } => lease::run(cfg, cmd),
+        Commands::Trash { cmd } => trash::run(cfg, cmd),
+        Commands::Skill { cmd } => skill::run(cfg, cmd),
+        Commands::Vhdx { cmd } => vhdx::run(cfg, cmd),
         Commands::Optimize {
             tool,
             path,
@@ -1112,332 +676,29 @@ pub fn run_cli(cli: Cli) -> i32 {
             clear_children_only,
             preflight_only,
             dry_run,
-        } => {
-            let opt = InPlaceOptimizer::new(cfg);
-            let target = OptimizationTarget {
+        } => optimize::run(
+            cfg,
+            OptimizationTarget {
                 path,
                 tool_id: tool,
                 strategy,
                 destination,
                 clear_children_only,
                 estimated_bytes: None,
-            };
-            if preflight_only {
-                let pre = opt.preflight(&[target]);
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&pre).unwrap_or_else(|_| "{}".into())
-                );
-                return if pre.can_execute { 0 } else { 2 };
-            }
-            match opt.execute(&[target], dry_run, false) {
-                Ok(diff) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&diff).unwrap_or_else(|_| "{}".into())
-                    );
-                    0
-                }
-                Err(OptimizerError::PreflightBlocked(pre)) => {
-                    let payload = serde_json::json!({
-                        "error": format!("前置风控未通过 ({} 项阻断)", pre.blocker_count),
-                        "preflight": pre
-                    });
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
-                    );
-                    2
-                }
-                Err(e) => {
-                    eprintln!("执行失败: {e}");
-                    1
-                }
-            }
-        }
-
+            },
+            preflight_only,
+            dry_run,
+        ),
         Commands::Undo {
             operation_id,
             dry_run,
-        } => {
-            let opt = InPlaceOptimizer::new(cfg);
-            match opt.undo_operation(&operation_id, dry_run) {
-                Ok(diff) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&diff).unwrap_or_else(|_| "{}".into())
-                    );
-                    0
-                }
-                Err(e) => {
-                    eprintln!("撤销失败: {e}");
-                    1
-                }
-            }
-        }
-
-        Commands::History { limit, id } => {
-            let store = DiffStore::new(cfg.history_db_path());
-            if let Some(op_id) = id {
-                match store.get_report(&op_id) {
-                    Some(rep) => {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())
-                        );
-                        0
-                    }
-                    None => {
-                        eprintln!("未找到操作审计记录: {op_id}");
-                        1
-                    }
-                }
-            } else {
-                let list = store.list_reports(limit);
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into())
-                );
-                0
-            }
-        }
-
-        Commands::Archive { cmd } => match cmd {
-            ArchiveCommands::Sync { tools, full } => {
-                let audit = AuditStore::new(cfg.history_db_path());
-                let archive_db = cfg.archive_db_path();
-                let engine = ArchiveSyncEngine::new(cfg);
-                let summary = engine.sync(tools.as_deref(), full);
-                let _ = audit.record_archive_sync("archive", &archive_db, &summary);
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".into())
-                );
-                0
-            }
-            ArchiveCommands::Stats => {
-                let store = ArchiveStore::new(cfg.archive_db_path());
-                let stats = store.get_stats();
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&stats).unwrap_or_else(|_| "{}".into())
-                );
-                0
-            }
-            ArchiveCommands::List {
-                tool,
-                project,
-                sort,
-                limit,
-            } => {
-                let engine = ArchiveSearchEngine::new(ArchiveStore::new(cfg.archive_db_path()));
-                let (total, items) = engine.browse_sessions(
-                    tool.as_deref(),
-                    project.as_deref(),
-                    &sort,
-                    limit,
-                    0,
-                );
-                let payload = serde_json::json!({ "total": total, "items": items });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
-                );
-                0
-            }
-            ArchiveCommands::Search {
-                query,
-                tool,
-                role,
-                regex,
-                limit,
-            } => {
-                let engine = ArchiveSearchEngine::new(ArchiveStore::new(cfg.archive_db_path()));
-                match engine.search_messages(&query, tool.as_deref(), role.as_deref(), regex, limit)
-                {
-                    Ok((total, items)) => {
-                        let payload = serde_json::json!({ "total": total, "items": items });
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
-                        );
-                        0
-                    }
-                    Err(e) => {
-                        eprintln!("检索失败: {e}");
-                        1
-                    }
-                }
-            }
-            ArchiveCommands::Export { session_id, output } => {
-                let audit = AuditStore::new(cfg.history_db_path());
-                let engine = ArchiveSearchEngine::new(ArchiveStore::new(cfg.archive_db_path()));
-                let Some(md) = engine.export_session_markdown(&session_id) else {
-                    eprintln!("未找到会话: {session_id}");
-                    return 1;
-                };
-                if let Some(out_path) = output {
-                    if let Err(e) = fs::write(&out_path, &md) {
-                        let _ = audit.record_archive_export(
-                            "archive",
-                            &session_id,
-                            &session_id,
-                            &out_path,
-                            md.len() as u64,
-                            false,
-                            Some(&e.to_string()),
-                        );
-                        eprintln!("写入文件失败: {e}");
-                        return 1;
-                    }
-                    let _ = audit.record_archive_export(
-                        "archive",
-                        &session_id,
-                        &session_id,
-                        &out_path,
-                        md.len() as u64,
-                        true,
-                        None,
-                    );
-                    println!("已导出到 {}", out_path.display());
-                } else {
-                    println!("{md}");
-                }
-                0
-            }
-        },
-    }
-}
-
-fn print_v3_report(report: &crate::foundation::types::FullGovernanceReport) {
-    println!(
-        "=== DiskWarden v{} 五环磁盘守护全景报告 ({} · 耗时 {:.2}s) ===",
-        env!("CARGO_PKG_VERSION"),
-        report.platform,
-        report.duration_seconds
-    );
-    println!(
-        "总纳管占用: {} | 可回收合计: {} [自动直清 (L0): {} | 手动处理: {}] | 核心保护: {}\n",
-        format_bytes(report.total_disk_bytes),
-        format_bytes(report.total_reclaimable_bytes),
-        format_bytes(report.total_l0_reclaimable_bytes),
-        format_bytes(report.total_l2_reclaimable_bytes),
-        format_bytes(report.total_l3_protected_bytes),
-    );
-    println!("分区水位:");
-    for d in &report.drives {
-        println!(
-            "  {:<4} 可用 {:>10} / {:>10} ({:>5.1}% 已用) [{}]",
-            d.drive,
-            format_bytes(d.free_bytes),
-            format_bytes(d.total_bytes),
-            d.used_percent,
-            d.level.label()
-        );
-    }
-    println!("\n五环空间汇总:");
-    for s in &report.ring_summaries {
-        println!(
-            "  {:<18} 项数 {:>3} | 总占 {:>10} | 可回收 {:>10} (直清 {} / 手动 {}) | 锁定 {} 项",
-            s.label,
-            s.node_count,
-            format_bytes(s.total_disk_bytes),
-            format_bytes(s.total_reclaimable_bytes),
-            format_bytes(s.l0_bytes),
-            format_bytes(s.l2_bytes),
-            s.locked_count
-        );
-    }
-    println!("\n重点治理项 (Top 30):");
-    let mut sorted = report.nodes.clone();
-    sorted.sort_by(|a, b| {
-        b.reclaimable_bytes
-            .cmp(&a.reclaimable_bytes)
-            .then_with(|| b.disk_bytes.cmp(&a.disk_bytes))
-    });
-    for n in sorted.iter().take(30) {
-        let locks: Vec<String> = n.lock_evidence.iter().map(|e| e.summary.clone()).collect();
-        let lock_tag = if locks.is_empty() {
-            String::new()
-        } else {
-            format!(" [锁: {}]", locks.join("; "))
-        };
-        println!(
-            "  [{}][{}] {} | 占 {} / 可省 {} | 建议 {} | {}{}",
-            n.ring.short_label(),
-            n.effective_tier.code(),
-            n.name,
-            format_bytes(n.disk_bytes),
-            format_bytes(n.reclaimable_bytes),
-            n.recommended_action.as_str(),
-            Path::new(&n.path).display(),
-            lock_tag
-        );
-    }
-}
-
-fn print_v2_report(report: &crate::models::ScanReport) {
-    println!(
-        "=== DiskWarden AI 客户端资产盘点报告 ({} · 耗时 {:.2}s) ===",
-        report.platform, report.duration_seconds
-    );
-    println!(
-        "总逻辑大小: {} | 总磁盘占用: {} | 第一波可安全清理/隔离: {} | SQLite 空闲页: {} | 异常告警: {} 项\n",
-        format_bytes(report.total_logical_bytes),
-        format_bytes(report.total_disk_bytes),
-        format_bytes(report.total_safe_cleanup_bytes),
-        format_bytes(report.total_reclaimable_sqlite_bytes),
-        report.bloat_alert_count
-    );
-    for t in &report.tools {
-        let status = if t.exists { "已检测" } else { "未找到" };
-        let comp = if t.ntfs_compressed { " [NTFS已压缩]" } else { "" };
-        println!(
-            "- {} ({}){} : 逻辑 {} / 占用 {} ({} 文件) | {}",
-            t.name,
-            status,
-            comp,
-            format_bytes(t.logical_bytes),
-            format_bytes(t.disk_bytes),
-            t.file_count,
-            t.path
-        );
-        for sub in &t.children {
-            if !sub.exists {
-                continue;
-            }
-            let mut tags = Vec::new();
-            if sub.cleanup_tier == "safe" {
-                tags.push("安全可隔离".to_string());
-            }
-            if let Some(h) = &sub.sqlite_health {
-                if h.error.is_none() {
-                    tags.push(format!(
-                        "SQLite 空闲页 {} ({:.1}%)",
-                        format_bytes(h.reclaimable_bytes),
-                        h.reclaimable_ratio * 100.0
-                    ));
-                    if !h.diagnosis_summary.is_empty()
-                        && !sub.bloat_warnings.iter().any(|w| w == &h.diagnosis_summary)
-                    {
-                        tags.push(h.diagnosis_summary.clone());
-                    }
-                }
-            }
-            tags.extend(sub.bloat_warnings.iter().cloned());
-            let extra = if tags.is_empty() {
-                String::new()
-            } else {
-                format!(" [{}]", tags.join(" | "))
-            };
-            println!(
-                "    ├─ {} ({}): 逻辑 {} / 占用 {}{}",
-                sub.name,
-                sub.node_type,
-                format_bytes(sub.logical_bytes),
-                format_bytes(sub.disk_bytes),
-                extra
-            );
-        }
+        } => optimize::undo(cfg, operation_id, dry_run),
+        Commands::History {
+            limit,
+            id,
+            hotspots,
+            drive,
+        } => history::run(cfg, limit, id, hotspots, drive),
+        Commands::Archive { cmd } => archive::run(cfg, cmd),
     }
 }

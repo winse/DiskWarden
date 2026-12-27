@@ -1,72 +1,202 @@
-name: Build & Release Windows Portable (DiskWarden Rust Native)
+name: Verify and release DiskWarden for Windows
 
 on:
+  pull_request:
   push:
-    branches:
-      - main
-    tags:
-      - "v*"
+    branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-windows-portable:
+  verify:
     runs-on: windows-latest
+    outputs:
+      release_tag: ${{ steps.version.outputs.release_tag }}
+    defaults:
+      run:
+        shell: pwsh
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
 
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Run Rust unit & integration tests
-        run: cargo test --verbose
-
-      - name: Build single-file Rust release executable
-        run: cargo build --release
-
-      - name: Smoke test single-file executable
-        shell: pwsh
+      - name: Check release version
+        id: version
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\release\diskwarden.exe dist\DiskWarden.exe
-          .\dist\DiskWarden.exe --help | Out-Host
-          .\dist\DiskWarden.exe drives --json | Out-Null
-          .\dist\DiskWarden.exe rules list | Out-Host
+          if ($env:GITHUB_REF_NAME -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            Write-Host 'Only stable vMAJOR.MINOR.PATCH tags can publish.'
+            exit 0
+          }
+          $metadata = cargo metadata --no-deps --locked --format-version 1
+          if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
+          $package = ($metadata | ConvertFrom-Json).packages | Where-Object name -eq 'diskwarden'
+          if ($env:GITHUB_REF_NAME -cne "v$($package.version)") { throw 'Tag does not match Cargo.toml' }
+          "release_tag=$env:GITHUB_REF_NAME" >> $env:GITHUB_OUTPUT
 
-      - name: Package Portable ZIP archive
-        shell: pwsh
+      - name: Measure native LZX support on both Windows volumes
+        id: lzx
         run: |
-          New-Item -ItemType Directory -Force -Path release_pkg\DiskWarden-Portable | Out-Null
-          Copy-Item dist\DiskWarden.exe release_pkg\DiskWarden-Portable\DiskWarden.exe
-          Copy-Item README.md release_pkg\DiskWarden-Portable\README.md
-          Compress-Archive -Path release_pkg\DiskWarden-Portable\* -DestinationPath DiskWarden-Windows-x64-Portable.zip -Force
+          $ErrorActionPreference = 'Stop'
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class DwProbe {
+              [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+              public static extern uint GetCompressedFileSizeW(string name, out uint hi);
+          }
+          '@
+          function Test-LzxVolume([string]$Root) {
+            $dir = Join-Path $Root ("dw-lzx-" + [guid]::NewGuid().ToString('N'))
+            if (Test-Path -LiteralPath $dir) { throw 'Unclean fixture path' }
+            New-Item -ItemType Directory -Path $dir | Out-Null
+            $file = Join-Path $dir 'session.sqlite'
+            $bytes = [Text.Encoding]::ASCII.GetBytes(("tool-result shell output log line 1234567890" + [char]10) * 25000)
+            [IO.File]::WriteAllBytes($file,$bytes)
+            $checksum = (Get-FileHash $file).Hash
+            [uint32]$high=0
+            $before = [DwProbe]::GetCompressedFileSizeW($file,[ref]$high)
+            $msg = & "$env:WINDIR\System32\compact.exe" /c /exe:lzx /i /q $file 2>&1
+            $code = $LASTEXITCODE
+            $after = [DwProbe]::GetCompressedFileSizeW($file,[ref]$high)
+            if ($checksum -ne (Get-FileHash $file).Hash -or $before -ne $bytes.Length) { throw 'Invalid compressed data sample' }
+            $ok = $code -eq 0 -and $after -gt 0 -and $after -lt ($before / 4)
+            $result = "$($file.Substring(0,1))-$before-$after-rc$code"
+            Write-Host "::notice::Native LZX $result $((($msg -join ' ') -replace '\s+',' '))"
+            [pscustomobject]@{ Valid=$ok; Description=$result }
+          }
+          $default = Test-LzxVolume $env:RUNNER_TEMP
+          $system = Test-LzxVolume ($env:SystemDrive + '\')
+          if (!$system.Valid) { throw 'The system volume does not support the required LZX operation' }
+          $first = if ($default.Valid) { $env:RUNNER_TEMP } else { $env:SystemDrive + '\dw-test-volume' }
+          "DW_FIRST_VOLUME=$first" >> $env:GITHUB_ENV
+          "result=$($default.Description) $($system.Description) tests-$($first.Substring(0,1))" >> $env:GITHUB_OUTPUT
+          exit 0
 
-      - name: Upload workflow artifact
+      - name: Isolate test data and temporary trash
+        run: |
+          $root = Join-Path $env:DW_FIRST_VOLUME "diskwarden-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          foreach ($folder in 'data', 'quarantine', 'tmp') {
+            New-Item -ItemType Directory -Path (Join-Path $root $folder) -Force | Out-Null
+          }
+          "DISKWARDEN_DATA_DIR=$root\data" >> $env:GITHUB_ENV
+          "DISKWARDEN_QUARANTINE_DIR=$root\quarantine" >> $env:GITHUB_ENV
+          "TMP=$root\tmp" >> $env:GITHUB_ENV
+          "TEMP=$root\tmp" >> $env:GITHUB_ENV
+          New-Item -ItemType Directory -Path "$root\tmp\trash" | Out-Null
+          "DISKWARDEN_TEST_TRASH_ROOT=$root\tmp\trash" >> $env:GITHUB_ENV
+          # Each test database gets a separate subdirectory under this temporary root.
+
+      - name: Check required integration test targets
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
+          $package = ($metadata | ConvertFrom-Json).packages | Where-Object name -eq 'diskwarden'
+          $tests = @($package.targets | Where-Object { $_.kind -contains 'test' -and $_.test })
+          $required = 'cursor_restore', 'guardian_policy', 'reliability_contract', 'space_summary', 'trash_recovery'
+          $missing = $required | Where-Object { $_ -cnotin $tests.name }
+          if ($missing) { throw "Missing integration test targets: $($missing -join ', ')" }
+
+      - name: Run tests
+        run: cargo test --locked --no-fail-fast
+
+      - name: Build Windows executable
+        run: cargo build --locked --release
+
+      - name: Package and verify the extracted portable ZIP
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path dist, package | Out-Null
+          Copy-Item target\release\diskwarden.exe package\DiskWarden.exe
+          Copy-Item README.md package\README.md
+          New-Item -ItemType Directory -Path package\rules\examples -Force | Out-Null
+          Copy-Item rules\examples\legacy_sandboxes.toml package\rules\examples\legacy_sandboxes.toml
+          $archive = 'dist\DiskWarden-Windows-x64-Portable.zip'
+          Compress-Archive -Path package\* -DestinationPath $archive
+          $unpacked = Join-Path $env:RUNNER_TEMP 'verify-portable'
+          Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
+          $exe = Join-Path $unpacked 'DiskWarden.exe'
+          if (!(Test-Path -LiteralPath (Join-Path $unpacked 'README.md') -PathType Leaf)) {
+            throw 'Portable ZIP lacks README.md'
+          }
+          $env:DISKWARDEN_DATA_DIR = Join-Path $unpacked 'smoke-data'
+          function Invoke-PortableCheck([string[]]$Arguments) {
+            $outputText = & $exe @Arguments | Out-String
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($outputText)) {
+              throw "DiskWarden $Arguments failed or produced no output (exit $LASTEXITCODE)"
+            }
+            return $outputText
+          }
+          $expected = (cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'diskwarden'
+          if ($LASTEXITCODE -ne 0 -or !$expected.version) { throw 'Cannot identify the package version' }
+          $actual = (Invoke-PortableCheck -Arguments @('--version')).Trim()
+          if ($actual -cne "diskwarden $($expected.version)") { throw "Wrong executable version $actual" }
+          if (!(Test-Path -LiteralPath (Join-Path $unpacked 'rules\examples\legacy_sandboxes.toml') -PathType Leaf)) {
+            throw 'Portable ZIP lacks legacy rule examples'
+          }
+          if ((Get-FileHash -LiteralPath $exe).Hash -cne (Get-FileHash -LiteralPath 'target\release\diskwarden.exe').Hash) {
+            throw 'Extracted executable differs from the release build'
+          }
+          Write-Host "::notice::Validated $actual, executable SHA-256 $((Get-FileHash -LiteralPath $exe).Hash)"
+          $helpText = Invoke-PortableCheck -Arguments @('--help')
+          if ($helpText -notmatch 'guard' -or $helpText -notmatch 'rules') { throw 'Incomplete help' }
+          $drives = Invoke-PortableCheck -Arguments @('drives', '--json') | ConvertFrom-Json -NoEnumerate
+          if ($drives -isnot [array] -or !$drives.Count) { throw 'No drives returned' }
+          foreach ($drive in $drives) {
+            if (!$drive.drive -or $null -eq $drive.free_bytes -or $null -eq $drive.level) {
+              throw 'Invalid drive summary'
+            }
+          }
+          $rules = Invoke-PortableCheck -Arguments @('rules', 'list', '--json') | ConvertFrom-Json
+          if (!$rules.rules_path -or $rules.counts.temp -lt 1 -or
+              $rules.rules.temp_rules.Count -ne $rules.counts.temp -or
+              $rules.rules.sandbox_roots -isnot [array] -or $rules.rules.sandbox_roots.Count -ne 0) {
+            throw 'Unexpected default rules'
+          }
+          Copy-Item -LiteralPath $exe -Destination dist\DiskWarden.exe
+
+      - name: Upload verified portable artifacts
         uses: actions/upload-artifact@v4
         with:
           name: DiskWarden-Windows-x64-Portable
+          if-no-files-found: error
           path: |
             dist/DiskWarden.exe
-            DiskWarden-Windows-x64-Portable.zip
+            dist/DiskWarden-Windows-x64-Portable.zip
 
-      - name: Publish GitHub Release
+  publish:
+    needs: verify
+    if: github.event_name == 'push' && github.ref_type == 'tag' && needs.verify.outputs.release_tag != ''
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: DiskWarden-Windows-x64-Portable
+          path: dist
+      - name: Publish verified stable tag
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'portable-latest' }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && format('DiskWarden {0} (Windows Native)', github.ref_name) || 'DiskWarden Windows Native (Latest)' }}
-          make_latest: ${{ startsWith(github.ref, 'refs/tags/') && 'true' || 'false' }}
+          tag_name: ${{ needs.verify.outputs.release_tag }}
+          name: DiskWarden ${{ needs.verify.outputs.release_tag }} (Windows x64)
+          make_latest: true
           generate_release_notes: true
+          fail_on_unmatched_files: true
           body: |
-            ## DiskWarden（磁盘守望者）${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'Windows Native (Latest)' }}
+            下载 **DiskWarden-Windows-x64-Portable.zip** 并解压，双击 **DiskWarden.exe** 打开桌面工作台。压缩包内含使用说明和默认停用的旧版规则示例。也可以单独下载 EXE。
 
-            - **单文件纯绿色便携程序 (`DiskWarden.exe`)**：原生暗色 `egui` 工作台（内嵌原生 Windows 图标与版本信息）+ 结构化 CLI + 应用内水位守护 + 标准 `stdio` MCP Server + Skill 导出器，零外部运行时、零注册表自启污染。
-            - **全景五环磁盘治理**：覆盖 AI 客户端状态与记忆、Agent 沙盒/Worktree/Playwright、`%TEMP%` 与工程构建/包缓存、本地大模型权重（Ollama / HuggingFace / 硬链接去重）及 Docker / WSL2 `.vhdx` 虚拟磁盘紧缩。
-            - **恢复成本三级自治（自动直清 L0 / 手动处理 / 核心保护 L3）+ 五维路径风控**：应用内守护仅自动清理零恢复成本 L0 项，手动项绝不自动动刀并配套「建议实施步骤 (`ActionPlaybook`)」与「同盘暂存备份 (48h 可撤销)」；精准识别进程路径锁、Win32 Restart Manager 句柄锁、僵尸孤儿进程、Docker Bind-Mount、Git 脏工作树与跨脚本引用。
-            - **全链路操作审计与独立暂存备份站**：GUI / CLI / 守护巡检 / MCP 全操作写入 `operations.db` 并记录完整受影响路径明细，支持详情弹窗检索、一键定位与 1 秒无损还原。
-            - **AI-Native 双向协同**：内置 `diskwarden mcp` 工具与 `.diskwarden.toml` 沙盒租约协议，让 AI Agent 学会先查水位、申报 TTL 与安全回收。
+            ### 清理与恢复
+
+            - 新安装默认只监测磁盘水位。授权后，守护巡检会永久删除符合规则的 L0 文件，仅销毁到期且通过核验的暂存项。
+            - 同盘暂存不会立即释放空间。请分别查看预计回收、已暂存和净释放。
+            - 如果 Cursor 数据库恢复时检测到新写入，请保留现库并将备份另存到新路径。
+
+            升级前请退出旧版守护并保留数据目录和备份。升级后先检查规则与清理授权，再运行 `DiskWarden.exe guard --once --history-only --dry-run --json`。
           files: |
             dist/DiskWarden.exe
-            DiskWarden-Windows-x64-Portable.zip
+            dist/DiskWarden-Windows-x64-Portable.zip

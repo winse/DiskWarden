@@ -20,7 +20,7 @@ impl ToolAdapter for CursorAdapter {
         "Cursor"
     }
     fn process_names(&self) -> &'static [&'static str] {
-        &["Cursor.exe", "cursor"]
+        &["Cursor.exe", "cursor", "cursor-agent.exe", "grok-agents", "grok-agents.exe"]
     }
 
     fn default_root_path(&self) -> PathBuf {
@@ -85,6 +85,38 @@ impl ToolAdapter for CursorAdapter {
                 true,
             ),
             SubdirSpec::new(
+                "Partitions",
+                "Partitions",
+                "Electron WebView 分区缓存（可安全清空重建）",
+                &["safe_quarantine"],
+                "safe",
+                true,
+            ),
+            SubdirSpec::new(
+                "logs",
+                "logs",
+                "客户端运行诊断日志（可安全清空）",
+                &["safe_quarantine"],
+                "safe",
+                true,
+            ),
+            SubdirSpec::new(
+                "GPUCache",
+                "GPUCache",
+                "Electron GPU 着色器缓存（可自动重建）",
+                &["safe_quarantine"],
+                "safe",
+                true,
+            ),
+            SubdirSpec::new(
+                "Cache",
+                "Cache",
+                "Electron HTTP/资源缓存（可自动重建）",
+                &["safe_quarantine"],
+                "safe",
+                true,
+            ),
+            SubdirSpec::new(
                 "CachedExtensionVSIXs",
                 "CachedExtensionVSIXs",
                 "已安装扩展缓存包",
@@ -140,7 +172,7 @@ impl ToolAdapter for CursorAdapter {
                     SubdirSpec::new(
                         "extensions",
                         "extensions",
-                        "已安装扩展（注意排查同扩展多版本并存）",
+                        "已安装扩展（注意排查同扩展多版本并存与隐藏临时目录）",
                         &["ntfs_compress"],
                         "",
                         false,
@@ -148,7 +180,7 @@ impl ToolAdapter for CursorAdapter {
                     SubdirSpec::new(
                         "projects",
                         "projects",
-                        "项目级 Agent Transcript (.jsonl) 与截图",
+                        "项目级 Agent Transcript (.jsonl) 与 assets 图片缓存",
                         &["ntfs_compress"],
                         "review",
                         false,
@@ -156,8 +188,8 @@ impl ToolAdapter for CursorAdapter {
                     SubdirSpec::new(
                         "ai-tracking",
                         "ai-tracking",
-                        "AI 代码生成追踪库",
-                        &["ntfs_compress"],
+                        "AI 代码生成追踪库（ai-code-tracking.db 易出现高空洞率，建议 VACUUM）",
+                        &["sqlite_vacuum", "ntfs_compress"],
                         "",
                         false,
                     ),
@@ -165,6 +197,40 @@ impl ToolAdapter for CursorAdapter {
                         "browser-logs",
                         "browser-logs",
                         "内置浏览器日志",
+                        &["safe_quarantine"],
+                        "safe",
+                        true,
+                    ),
+                ],
+            },
+            ExtraRootSpec {
+                name: ".grok".into(),
+                path: home_dir().join(".grok"),
+                description: "Cursor 3.x Agent Host Daemon 数据目录 (~/.grok，进程名 grok-agents，含从 state.vscdb 迁移的历史会话)".into(),
+                recommended_strategies: vec!["ntfs_compress".into(), "relocate_junction".into()],
+                cleanup_tier: "review".into(),
+                clear_children_only: false,
+                subdirs: vec![
+                    SubdirSpec::new(
+                        "sessions",
+                        "agent-host-daemon/sessions",
+                        "Cursor 3.x Agent Host 会话库（含 migrated-from-renderer-cas 历史迁移副本，可按保留天数清理旧会话）",
+                        &["ntfs_compress", "relocate_junction"],
+                        "review",
+                        false,
+                    ),
+                    SubdirSpec::new(
+                        "versions",
+                        "agent-host-daemon/versions",
+                        "Agent Host Daemon 运行版本目录（可裁剪非 current 的旧版本）",
+                        &["ntfs_compress"],
+                        "review",
+                        false,
+                    ),
+                    SubdirSpec::new(
+                        "node-compile-cache",
+                        "agent-host-daemon/node-compile-cache",
+                        "Agent Host Node.js 编译缓存（可安全清空重建）",
                         &["safe_quarantine"],
                         "safe",
                         true,
