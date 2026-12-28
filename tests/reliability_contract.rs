@@ -36,6 +36,31 @@ fn rules_checked_save_rejects_stale_agent_snapshot() {
     assert_eq!(cfg.load_rules().stale_days, baseline.stale_days);
 }
 
+#[test]
+fn rules_checked_save_preserves_forward_compatible_fields() {
+    let tmp = tempdir().unwrap();
+    let cfg = test_config(tmp.path());
+    fs::write(
+        cfg.rules_path(),
+        "warm_hours = 12\nfuture_agent_setting = \"keep-me\"\n",
+    )
+    .unwrap();
+    let baseline = cfg.load_rules_strict().unwrap();
+    assert_eq!(
+        baseline.extra_fields["future_agent_setting"].as_str(),
+        Some("keep-me")
+    );
+    let mut changed = baseline.clone();
+    changed.warm_hours = 24;
+    cfg.save_rules_checked(&changed, Some(&baseline)).unwrap();
+    let saved: toml::Table = fs::read_to_string(cfg.rules_path())
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(saved["warm_hours"].as_integer(), Some(24));
+    assert_eq!(saved["future_agent_setting"].as_str(), Some("keep-me"));
+}
+
 fn reclaim(config: &DiskWardenConfig, path: &Path, mode: &str, caches: bool, dry: bool) -> Value {
     let response = call(
         config,

@@ -630,6 +630,9 @@ pub struct BuiltinSandboxBundle {
     pub warm_hours: u64,
     #[serde(alias = "stale_days_l1", default = "default_4")]
     pub stale_days: u64,
+    /// Preserve forward-compatible settings when an older binary rewrites rules.toml.
+    #[serde(flatten, default)]
+    pub extra_fields: toml::Table,
     #[serde(default)]
     pub protected_globs: Vec<String>,
     #[serde(default)]
@@ -656,6 +659,9 @@ pub struct RulesConfig {
     pub warm_hours: u64,
     #[serde(alias = "stale_days_l1", default = "default_4")]
     pub stale_days: u64,
+    /// Preserve forward-compatible settings when an older binary rewrites rules.toml.
+    #[serde(flatten, default)]
+    pub extra_fields: toml::Table,
 }
 
 impl Default for RulesConfig {
@@ -684,6 +690,7 @@ impl RulesConfig {
             protected_globs: sb.protected_globs,
             warm_hours: sb.warm_hours,
             stale_days: sb.stale_days,
+            extra_fields: toml::Table::new(),
         }
     }
 

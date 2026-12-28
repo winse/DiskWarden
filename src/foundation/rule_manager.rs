@@ -1272,6 +1272,7 @@ fn run_preview_for_validated(
         protected_globs: base_rules.protected_globs.clone(),
         warm_hours: base_rules.warm_hours,
         stale_days: base_rules.stale_days,
+        extra_fields: base_rules.extra_fields.clone(),
     };
 
     let guard = SafetyGuard::capture(&isolated, true);
