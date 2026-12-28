@@ -148,8 +148,34 @@ impl DiskWardenConfig {
 
     /// 原子持久化规则配置到 rules.toml（先写临时文件再替换，避免多 Agent 并发读写损坏）
     pub fn save_rules(&self, rules: &RulesConfig) -> std::io::Result<()> {
+        self.save_rules_checked(rules, None)
+    }
+
+    /// 在排他锁和基线校验下保存规则，避免旧的 CLI/MCP 草稿覆盖并发写入。
+    pub fn save_rules_checked(
+        &self,
+        rules: &RulesConfig,
+        expected: Option<&RulesConfig>,
+    ) -> std::io::Result<()> {
         self.ensure_data_dir();
-        self.load_rules_strict().map_err(std::io::Error::other)?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.rules_path().with_extension("lock"))?;
+        lock.try_lock().map_err(|e| {
+            std::io::Error::other(format!("其他实例正在保存规则，未覆盖：{e}"))
+        })?;
+        let disk = self.load_rules_strict().map_err(std::io::Error::other)?;
+        let changed_since_snapshot = expected.is_some_and(|old| {
+            serde_json::to_vec(old).ok() != serde_json::to_vec(&disk).ok()
+        });
+        if changed_since_snapshot {
+            return Err(std::io::Error::other(
+                "rules.toml 已在其他实例更改。请先重新加载，核对授权后再保存",
+            ));
+        }
         let body = toml::to_string_pretty(rules)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
         replace_config(&self.rules_path(), &body)

@@ -110,6 +110,34 @@ impl CleanupExecutor {
             items.push(item);
         }
 
+        // A hard-linked file can be selected by two separate purge requests in
+        // one batch.  Estimating each request in isolation reports zero for
+        // both links even though removing the second one releases the shared
+        // allocation.  Recompute the fast-purge estimates over the complete
+        // batch so preview and execution use the same file-identity union.
+        if dry_run {
+            let mut selected = Vec::<PathBuf>::new();
+            for item in &mut items {
+                if item.strategy != GovernanceAction::FastPurge.as_str() {
+                    continue;
+                }
+                let paths: Vec<PathBuf> = item
+                    .affected_paths
+                    .iter()
+                    .filter(|p| p.outcome == "dry_run")
+                    .map(|p| PathBuf::from(&p.path))
+                    .collect();
+                if paths.is_empty() {
+                    continue;
+                }
+                let before = dedup_hardlink::predicted_release(&selected);
+                selected.extend(paths);
+                let after = dedup_hardlink::predicted_release(&selected);
+                let incremental = after.saturating_sub(before);
+                item.estimated_reclaim_bytes = Some(incremental);
+            }
+        }
+
         let total_duration = (t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
         let tot_b_log: u64 = items.iter().map(|i| i.before_logical_bytes).sum();
         let tot_b_disk: u64 = items.iter().map(|i| i.before_disk_bytes).sum();
@@ -218,6 +246,35 @@ impl CleanupExecutor {
                     Ok(paths) if paths.len() == 1 && paths[0] == root => {}
                     Ok(_) => return unchanged(node, action, "skipped", "目录中有受保护项，不允许整目录隔离".into()),
                     Err(e) => return unchanged(node, action, "skipped", e),
+                }
+            }
+        }
+
+        // Permanent protected globs apply to every descendant. The shallow
+        // node check is insufficient when a destructive operation removes an
+        // entire directory in one call.
+        if matches!(
+            action,
+            GovernanceAction::FastPurge
+                | GovernanceAction::SameVolumeTrash
+                | GovernanceAction::RetainLatestN
+                | GovernanceAction::SafeQuarantine
+        ) {
+            if let Some(g) = guard {
+                let roots: Vec<&Path> = if node.member_paths.is_empty() {
+                    vec![Path::new(&node.path)]
+                } else {
+                    node.member_paths.iter().map(Path::new).collect()
+                };
+                for root in roots {
+                    if let Some(reason) = g.whitelist.match_tree(root) {
+                        return unchanged(
+                            node,
+                            action,
+                            "skipped",
+                            format!("永久保护白名单阻断了递归清理: {reason}"),
+                        );
+                    }
                 }
             }
         }

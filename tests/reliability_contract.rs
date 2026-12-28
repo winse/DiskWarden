@@ -15,6 +15,27 @@ fn call(config: &DiskWardenConfig, name: &str, args: Value) -> Value {
     handle_jsonrpc_line(&rpc.to_string(), config).unwrap()["result"].take()
 }
 
+#[test]
+fn rules_checked_save_rejects_stale_agent_snapshot() {
+    let tmp = tempdir().unwrap();
+    let cfg = test_config(tmp.path());
+    let baseline = cfg.load_rules();
+    cfg.save_rules(&baseline).unwrap();
+
+    let mut concurrent = baseline.clone();
+    concurrent.warm_hours += 1;
+    cfg.save_rules(&concurrent).unwrap();
+
+    let mut stale_draft = baseline.clone();
+    stale_draft.stale_days += 1;
+    let err = cfg
+        .save_rules_checked(&stale_draft, Some(&baseline))
+        .expect_err("a stale writer must not overwrite a concurrent rules update");
+    assert!(err.to_string().contains("rules.toml 已在其他实例更改"));
+    assert_eq!(cfg.load_rules().warm_hours, concurrent.warm_hours);
+    assert_eq!(cfg.load_rules().stale_days, baseline.stale_days);
+}
+
 fn reclaim(config: &DiskWardenConfig, path: &Path, mode: &str, caches: bool, dry: bool) -> Value {
     let response = call(
         config,
@@ -82,6 +103,46 @@ fn keep_deliverables_mcp_stage_restore_delete_and_preview() {
     assert_eq!(fast["report"]["total_saved_disk_bytes"], 65536);
     assert!(!junk.exists());
     check();
+}
+
+#[test]
+fn nested_global_protected_glob_blocks_mcp_purge() {
+    let tmp = tempdir().unwrap();
+    let cfg = test_config(tmp.path());
+    let mut rules = cfg.load_rules();
+    rules.protected_globs.push("*.safetensors".into());
+    cfg.save_rules(&rules).unwrap();
+    let root = tmp.path().join("sandbox");
+    let protected = root.join("dist/model.safetensors");
+    fs::create_dir_all(protected.parent().unwrap()).unwrap();
+    fs::write(&protected, vec![1; 65536]).unwrap();
+    fs::write(root.join("junk.bin"), vec![2; 65536]).unwrap();
+
+    let response = call(&cfg, "reclaim_completed_scratch", json!({
+        "path": root, "mode": "fast_purge", "dry_run": false
+    }));
+    assert_eq!(response["isError"], true, "{response}");
+    assert!(protected.exists(), "{response}");
+    assert!(root.join("junk.bin").exists(), "the whole operation must be blocked");
+}
+
+#[test]
+fn legacy_lease_glob_still_protects_nested_delivery() {
+    let tmp = tempdir().unwrap();
+    let cfg = test_config(tmp.path());
+    let root = tmp.path().join("sandbox");
+    let nested = root.join("dist/win/app.zip");
+    fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    fs::write(&nested, vec![1; 65536]).unwrap();
+    fs::write(root.join("dist/old.log"), vec![2; 65536]).unwrap();
+    let register = call(&cfg, "register_scratch_lease", json!({
+        "path": root, "owner_agent": "test", "ttl_hours": 24,
+        "keep_deliverables": ["dist/*.zip"]
+    }));
+    assert_eq!(register["isError"], false, "{register}");
+    let body = reclaim(&cfg, &root, "fast_purge", false, false);
+    assert!(nested.exists(), "{body}");
+    assert!(!root.join("dist/old.log").exists(), "{body}");
 }
 
 #[test]
@@ -391,6 +452,23 @@ fn space_accounting_live_hardlink_beats_cached_node_size() {
             .total_saved_disk_bytes,
         65536
     );
+}
+
+#[test]
+fn batch_fast_purge_preview_accounts_hardlinks_across_requests() {
+    use diskwarden::foundation::executor::CleanupExecutor;
+    let tmp = tempdir().unwrap();
+    let first = tmp.path().join("a.bin");
+    let second = tmp.path().join("b.bin");
+    fs::write(&first, vec![5; 65536]).unwrap();
+    fs::hard_link(&first, &second).unwrap();
+    let exec = CleanupExecutor::new(test_config(tmp.path()), Default::default());
+    let report = exec.execute_batch(&[request(&first), request(&second)], None, true);
+    assert_eq!(report.items[0].estimated_reclaim_bytes, Some(0));
+    assert_eq!(report.items[1].estimated_reclaim_bytes, Some(65536));
+    assert_eq!(report.estimated_reclaim_bytes, 65536);
+    assert_eq!(report.total_saved_disk_bytes, 0);
+    assert!(first.exists() && second.exists());
 }
 
 #[test]

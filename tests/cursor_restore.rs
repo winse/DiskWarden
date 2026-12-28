@@ -7,6 +7,8 @@ use diskwarden::foundation::executor::same_vol_trash::{
     purge_expired_trash, purge_same_volume_trash_entry, reconcile_trash,
     restore_from_same_volume_trash, restore_from_same_volume_trash_audited,
 };
+use diskwarden::diff_store::DiffStore;
+use diskwarden::models::{DiffItem, DiffReport};
 use rusqlite::{Connection, OpenFlags};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,11 +21,13 @@ fn sample(root: &Path, name: &str) -> PathBuf {
          CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB);
          CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);
          CREATE TABLE composerHeaders(composerId TEXT PRIMARY KEY, value TEXT);
+         CREATE TABLE sqliteCache (key TEXT PRIMARY KEY, value TEXT);
          INSERT INTO ItemTable VALUES ('theme','blue');
          INSERT INTO cursorDiskKV VALUES ('composerDraft:d1','draft');
          INSERT INTO cursorDiskKV VALUES ('bubbleId:s1:b1','old message');
          INSERT INTO cursorDiskKV VALUES ('agentKv:b1',zeroblob(131072));
          INSERT INTO composerHeaders VALUES ('s1','header');
+         INSERT INTO sqliteCache VALUES ('keep','user table');
          PRAGMA wal_checkpoint(TRUNCATE);"
     ).unwrap();
     path
@@ -35,12 +39,36 @@ fn check(path: &Path, expected_theme: &str, original: bool) {
     assert_eq!(text("PRAGMA integrity_check"), "ok");
     assert_eq!(text("SELECT value FROM ItemTable WHERE key='theme'"), expected_theme);
     assert_eq!(text("SELECT value FROM composerHeaders WHERE composerId='s1'"), "header");
+    assert_eq!(text("SELECT value FROM sqliteCache WHERE key='keep'"), "user table");
     assert_eq!(text("SELECT value FROM cursorDiskKV WHERE key='composerDraft:d1'"), "draft");
     let message: i64 = con.query_row(
         "SELECT count(*) FROM cursorDiskKV WHERE key='bubbleId:s1:b1' AND value='old message'",
         [], |r| r.get(0),
     ).unwrap();
     assert_eq!(message, if original { 1 } else { 0 });
+}
+
+#[test]
+fn cursor_migration_ledger_requires_every_target_to_be_complete() {
+    use diskwarden::foundation::executor::cursor_db_prune::is_cursor_agent_host_migration_completed;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.vscdb");
+    fs::write(&db, b"placeholder").unwrap();
+    let ledger = dir.path().join("agent-host-import-ledger.json");
+
+    fs::write(&ledger, r#"{"targets":{"molten-local":{"completed":true}}}"#).unwrap();
+    assert!(is_cursor_agent_host_migration_completed(&db));
+    fs::write(
+        &ledger,
+        r#"{"targets":{"molten-local":{"completed":true},"remote":{"completed":false}}}"#,
+    )
+    .unwrap();
+    assert!(!is_cursor_agent_host_migration_completed(&db));
+    fs::write(&ledger, r#"{"targets":{"remote":{}}}"#).unwrap();
+    assert!(!is_cursor_agent_host_migration_completed(&db));
+    fs::write(&ledger, b"not-json").unwrap();
+    assert!(!is_cursor_agent_host_migration_completed(&db));
 }
 
 fn prune(audit: &AuditStore, path: &Path, backup: Option<&Path>) -> TrashEntryRecord {
@@ -219,6 +247,70 @@ fn cursor_restore_external_final_status_failure_retains_both_versions() {
 }
 
 #[test]
+fn cursor_restore_copy_recovers_from_truncated_marker_using_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit = AuditStore::new(dir.path().join("operations.db"));
+    let current = sample(dir.path(), "source.db");
+    Connection::open(&audit.db_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER deny_final_status BEFORE UPDATE ON trash_entries
+             WHEN NEW.status='staged' BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+        .unwrap();
+    let err = prune_and_rebuild_cursor_state_db(
+        &current,
+        Some(&dir.path().join("backups")),
+        Some(&audit),
+        "op-marker",
+        48,
+        false,
+    )
+    .unwrap_err();
+    assert!(err.contains("needs_recovery"), "{err}");
+    reconcile_trash(&audit).unwrap();
+    let rec = audit
+        .list_trash_entries(false, 10)
+        .into_iter()
+        .find(|r| r.operation_id == "op-marker")
+        .unwrap();
+    assert_eq!(rec.status, "needs_recovery");
+    fs::write(
+        format!("{}.cursor-restore.json", rec.trash_path),
+        b"{\"id\":",
+    )
+    .unwrap();
+    let dst = dir.path().join("recovered").join("saved.db");
+    copy_cursor_backup_to(&rec.id, &audit, &dst).unwrap();
+    check(&dst, "blue", true);
+    check(&current, "blue", false);
+}
+
+#[test]
+fn lzx_undo_marks_source_operation_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DiffStore::new(dir.path().join("operations.db"));
+    let report = DiffReport {
+        operation_id: "lzx-op".into(),
+        created_at: "2026-01-01T00:00:00Z".into(),
+        dry_run: false,
+        items: vec![DiffItem {
+            path: "C:\\fixture".into(),
+            tool_id: "cursor".into(),
+            strategy: "ntfs_lzx_compress".into(),
+            reversible: true,
+            status: "success".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    store.save_report(&report).unwrap();
+    assert!(store.mark_undone("lzx-op"));
+    assert!(store.get_report("lzx-op").unwrap().items[0].undone);
+    assert!(!store.mark_undone("lzx-op"));
+}
+
+#[test]
 fn cursor_restore_cli_dry_run_uses_custom_database_name() {
     let dir = tempfile::tempdir().unwrap();
     let copy = sample(dir.path(), "copy.db");
@@ -243,6 +335,31 @@ fn cursor_restore_cli_dry_run_uses_custom_database_name() {
     assert_eq!(result["dry_run"], true);
     assert_eq!(fs::read(copy).unwrap(), original);
     assert_eq!(fs::read(default).unwrap(), b"not the requested database");
+    assert_eq!(fs::read_dir(trash).unwrap().count(), 0);
+}
+
+#[test]
+fn cursor_restore_cli_relative_database_honors_parent_keep_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(dir.path().join(".diskwardenkeep"), b"keep").unwrap();
+    let copy = sample(&sub, "copy.db");
+    let data = dir.path().join("isolated");
+    let trash = dir.path().join("trash");
+    fs::create_dir_all(&trash).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_diskwarden"))
+        .current_dir(&sub)
+        .env("DISKWARDEN_DATA_DIR", &data)
+        .env("DISKWARDEN_TEST_TRASH_ROOT", &trash)
+        .args(["--data-dir", data.to_str().unwrap(), "cursor-prune-db", "--db", "copy.db", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["status"], "blocked");
+    assert!(result["message"].as_str().unwrap().contains("保护标记"));
+    assert!(copy.exists());
     assert_eq!(fs::read_dir(trash).unwrap().count(), 0);
 }
 

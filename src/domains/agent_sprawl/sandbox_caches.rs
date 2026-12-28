@@ -282,6 +282,17 @@ fn collect_sandbox_cache_candidates(
     sandbox_root: &Path,
     rules: &RulesConfig,
 ) -> (Vec<SandboxCacheCandidate>, Vec<PathBuf>) {
+    fn has_reparse_ancestor(root: &Path, candidate: &Path) -> bool {
+        let Ok(rel) = candidate.strip_prefix(root) else { return true };
+        let mut cur = root.to_path_buf();
+        for component in rel.components() {
+            cur.push(component.as_os_str());
+            if is_reparse_point(&cur) {
+                return true;
+            }
+        }
+        false
+    }
     let active_retain: Vec<&RetainRuleSpec> =
         rules.retain_rules.iter().filter(|r| r.enabled).collect();
     let active_artifacts: Vec<&WorkspaceArtifactRuleSpec> = rules
@@ -320,7 +331,7 @@ fn collect_sandbox_cache_candidates(
                 .target_rel_suffix
                 .replace('/', std::path::MAIN_SEPARATOR_STR);
             let cand = dir.join(&rel_norm);
-            if cand.is_dir() && !is_reparse_point(&cand) {
+            if cand.is_dir() && !has_reparse_ancestor(sandbox_root, &cand) {
                 push_unique_candidate(
                     &mut seen_paths,
                     &mut candidates,
@@ -344,7 +355,7 @@ fn collect_sandbox_cache_candidates(
                 "rel_path" | "kondo_build_dir" => {
                     if let Some(rel) = &ar.rel_path {
                         let cand = dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-                        if cand.exists() && !is_reparse_point(&cand) {
+                        if cand.exists() && !has_reparse_ancestor(sandbox_root, &cand) {
                             let ck = normalize_path_key(&cand);
                             claimed_child_keys.insert(ck);
                             push_unique_candidate(
@@ -363,12 +374,14 @@ fn collect_sandbox_cache_candidates(
                     if let Some(parent_rel) = &ar.parent_dir {
                         let parent =
                             dir.join(parent_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-                        if parent.is_dir() && !is_reparse_point(&parent) {
+                        if parent.is_dir() && !has_reparse_ancestor(sandbox_root, &parent) {
                             if let Some(gs) = compile_globset(&ar.entry_globs) {
                                 if let Ok(rd) = fs::read_dir(&parent) {
                                     for e in rd.flatten() {
                                         let ep = e.path();
-                                        if is_reparse_point(&ep) {
+                                        if is_reparse_point(&ep)
+                                            || has_reparse_ancestor(sandbox_root, &ep)
+                                        {
                                             continue;
                                         }
                                         let ename = e.file_name().to_string_lossy().into_owned();

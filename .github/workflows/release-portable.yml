@@ -102,7 +102,9 @@ jobs:
           if ($missing) { throw "Missing integration test targets: $($missing -join ', ')" }
 
       - name: Run tests
-        run: cargo test --locked --no-fail-fast
+        # Serialize Windows test targets to avoid Win32 sharing violations
+        # while Cargo starts freshly built integration executables.
+        run: cargo test --locked --no-fail-fast --jobs 1 -- --test-threads=1
 
       - name: Build Windows executable
         run: cargo build --locked --release

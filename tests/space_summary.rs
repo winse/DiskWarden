@@ -9,16 +9,16 @@ use diskwarden::foundation::{
         ref_and_lease::CrossRefIndex, SafetyGuard,
     },
     history_index::{
-        apply_diff_report_to_cached_report, history_upsert_from_node, merge_history_probe_into_report,
-        probe_history_targets,
+        apply_diff_report_to_cached_report, build_target_key, history_upsert_from_node,
+        merge_history_probe_into_report, probe_history_targets, CleanupHistoryUpsert,
     },
     scanner::scan_tree_aggregate,
-    types::{FullGovernanceReport, GovernanceAction, GovernanceNode, RestoreCostTier, RingKind, RulesConfig},
+    types::{FullGovernanceReport, GovernanceAction, GovernanceNode, RestoreCostTier, RingKind, RulesConfig, TempRuleSpec},
 };
 use diskwarden::gui::tab_rings::summarize_report_for_drive;
 use diskwarden::models::{DiffItem, DiffReport};
 use serde_json::json;
-use std::{fs, path::Path};
+use std::{collections::HashMap, fs, path::Path};
 
 fn guard() -> SafetyGuard {
     SafetyGuard::for_testing(ProcessSnapshot::from_records(Vec::new()), DockerMountSnapshot::default(),
@@ -108,6 +108,63 @@ fn model_space_summary_and_history_consistency() {
         assert_eq!(patched.nodes.len(), 2);
         assert!(patched.nodes.iter().any(|n| n.id.contains("old_snapshots")));
     }
+}
+
+#[test]
+fn history_probe_keeps_same_temp_rule_on_two_roots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("temp-a");
+    let b = tmp.path().join("temp-b");
+    fs::create_dir_all(&a).unwrap();
+    fs::create_dir_all(&b).unwrap();
+    fs::write(a.join("old.log"), vec![1; 8192]).unwrap();
+    fs::write(b.join("old.log"), vec![2; 8192]).unwrap();
+
+    let mut rules = RulesConfig::default();
+    rules.temp_rules.push(TempRuleSpec {
+        id: "same_temp_rule".into(),
+        name: "same temp rule".into(),
+        enabled: true,
+        globs: vec!["old.log".into()],
+        min_age_hours: 0,
+        keep_latest_n: None,
+        restore_cost: "L0".into(),
+        action: "fast_purge".into(),
+        lock_hints: Vec::new(),
+        description: String::new(),
+        created_by: None,
+        updated_at: None,
+    });
+    let make = |path: &Path| CleanupHistoryUpsert {
+        target_key: build_target_key("temp_rule", "same_temp_rule", &path.to_string_lossy()),
+        target_kind: "temp_rule".into(),
+        ring: RingKind::PatternAndCaches.code().into(),
+        provider_id: "same_temp_rule".into(),
+        name: "same temp rule".into(),
+        path: path.to_string_lossy().into(),
+        drive: "C:".into(),
+        tier: "L0".into(),
+        action: "fast_purge".into(),
+        clear_children_only: false,
+        retain_keep_n: None,
+        retain_hash_dirs_only: false,
+        min_age_hours: 0,
+        keep_file_globs: Vec::new(),
+        retain_entry_globs: Vec::new(),
+        metadata: HashMap::new(),
+        freed_bytes: 0,
+        seen_bytes: 8192,
+        observed_at: None,
+    };
+    let audit = AuditStore::new(tmp.path().join("history.db"));
+    audit.record_scan_hotspot_target(&make(&a)).unwrap();
+    audit.record_scan_hotspot_target(&make(&b)).unwrap();
+    let targets = audit.list_all_history_targets(10);
+    let probe = probe_history_targets(&targets, &rules, &guard(), Some(&audit));
+    assert_eq!(probe.hit_count, 2);
+    assert_eq!(probe.nodes.len(), 2);
+    assert_ne!(probe.nodes[0].id, probe.nodes[1].id);
+    assert!(probe.nodes.iter().all(|n| n.id.contains("same_temp_rule:")));
 }
 
 #[test]

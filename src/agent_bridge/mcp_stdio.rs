@@ -669,6 +669,9 @@ fn tool_reclaim_completed_scratch(args: &Value, config: &DiskWardenConfig) -> Va
             let selected = if let Some(reason) = blocked {
                 node.metadata.insert("mcp_skip_reason".into(), reason);
                 GovernanceAction::ManualOnly
+            } else if let Err(reason) = choose_cache_action(node.recommended_action, action) {
+                node.metadata.insert("mcp_skip_reason".into(), reason.into());
+                GovernanceAction::ManualOnly
             } else if node.recommended_action == GovernanceAction::RetainLatestN {
                 GovernanceAction::RetainLatestN
             } else {
@@ -870,6 +873,21 @@ fn reclaim_response(report: crate::models::DiffReport, caches_only: bool, cache_
     }));
     result["isError"] = json!(error || status == "partial" || (skipped > 0 && !changed));
     result
+}
+
+fn choose_cache_action(
+    recommended: GovernanceAction,
+    requested: GovernanceAction,
+) -> Result<GovernanceAction, &'static str> {
+    if recommended == GovernanceAction::RetainLatestN
+        && requested == GovernanceAction::SameVolumeTrash
+    {
+        Err("该缓存需要保留最新项规划，当前仅支持显式 fast_purge，已跳过以避免绕过暂存")
+    } else if recommended == GovernanceAction::RetainLatestN {
+        Ok(GovernanceAction::RetainLatestN)
+    } else {
+        Ok(requested)
+    }
 }
 
 fn tool_inspect_reclaimable_bloat(args: &Value, config: &DiskWardenConfig) -> Value {
@@ -1175,5 +1193,28 @@ mod reclaim_response_tests {
             assert_eq!(body["reclaimed"], reclaimed, "{rpc}");
             assert_eq!(rpc["isError"], is_error, "{rpc}");
         }
+    }
+}
+
+#[cfg(test)]
+mod reclaim_action_tests {
+    use super::choose_cache_action;
+    use crate::foundation::types::GovernanceAction;
+
+    #[test]
+    fn retain_cache_cannot_bypass_trash_mode() {
+        assert!(choose_cache_action(
+            GovernanceAction::RetainLatestN,
+            GovernanceAction::SameVolumeTrash
+        )
+        .is_err());
+        assert_eq!(
+            choose_cache_action(
+                GovernanceAction::RetainLatestN,
+                GovernanceAction::FastPurge
+            )
+            .unwrap(),
+            GovernanceAction::RetainLatestN
+        );
     }
 }

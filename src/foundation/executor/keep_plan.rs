@@ -27,12 +27,23 @@ pub fn strict_globs(globs: &[String]) -> Result<GlobSet, String> {
         }
         let g = GlobBuilder::new(pattern)
             .case_insensitive(true)
-            .literal_separator(true)
             .build()
             .map_err(|e| format!("无效的保留规则 {raw:?}: {e}"))?;
         builder.add(g);
     }
     builder.build().map_err(|e| format!("编译保留规则失败: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strict_globs;
+
+    #[test]
+    fn legacy_keep_glob_star_matches_nested_path() {
+        let globs = strict_globs(&["dist/*.zip".into()]).expect("valid glob");
+        assert!(globs.is_match("dist/app.zip"));
+        assert!(globs.is_match("dist/win/app.zip"));
+    }
 }
 
 pub(crate) fn select(root: &Path, target: &Path, globs: &[String]) -> Result<Selection, String> {

@@ -10,6 +10,7 @@ use diskwarden::foundation::{
     scanner::now_unix_secs,
     types::{CustomRuleSpec, GovernanceAction, GuardianConfig, RestoreCostTier, RetainRuleSpec, RulesConfig},
 };
+use diskwarden::foundation::platform_fs::{create_directory_junction, remove_directory_junction};
 use diskwarden::models::{DiffItem, DiffReport};
 use serde_json::json;
 use std::fs;
@@ -305,6 +306,46 @@ fn guardian_policy_old_sandbox_target_requires_live_rule_and_markers() {
     assert_eq!(hits(&rules), 0);
     assert_eq!(new_kind, "workspace_artifact_dir");
     assert!(sandbox.join("artifact").is_file());
+}
+
+#[test]
+fn guardian_policy_sandbox_rejects_reparse_ancestor_but_keeps_plain_target() {
+    let (tmp, _cfg) = isolated();
+    let sandbox = tmp.path().join("sandbox");
+    let outside = tmp.path().join("outside");
+    let linked = sandbox.join("linked");
+    let plain = sandbox.join("plain/cache");
+    fs::create_dir_all(&plain).unwrap();
+    old_file(&plain.join("old.bin"), 8192, 4);
+    fs::create_dir_all(outside.join("cache")).unwrap();
+    old_file(&outside.join("cache/secret.bin"), 8192, 4);
+    create_directory_junction(&linked, &outside).unwrap();
+
+    let mut rules = RulesConfig::builtin();
+    rules.retain_rules.extend([
+        serde_json::from_value(json!({
+            "id":"linked_cache", "name":"linked cache",
+            "target_rel_suffix":"linked/cache", "min_age_hours":1,
+            "keep_latest_n":1, "restore_cost":"L2", "action":"same_volume_trash"
+        })).unwrap(),
+        serde_json::from_value(json!({
+            "id":"plain_cache", "name":"plain cache",
+            "target_rel_suffix":"cache", "min_age_hours":1,
+            "keep_latest_n":1, "restore_cost":"L2", "action":"same_volume_trash"
+        })).unwrap(),
+    ]);
+    let guard = SafetyGuard::capture(&rules, false);
+    let nodes = discover_sandbox_build_caches(
+        &sandbox, "sandbox", false, &rules, &guard, now_unix_secs(), 1,
+    );
+
+    assert!(nodes.iter().any(|n| n.provider_id == "plain_cache"));
+    assert!(!nodes.iter().any(|n| {
+        n.provider_id == "linked_cache"
+            || n.path.to_ascii_lowercase().contains("\\linked\\")
+            || n.path.to_ascii_lowercase().contains("/linked/")
+    }));
+    remove_directory_junction(&linked).unwrap();
 }
 
 #[test]

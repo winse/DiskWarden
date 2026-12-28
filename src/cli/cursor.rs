@@ -25,6 +25,20 @@ pub(super) fn run(
             .join("globalStorage")
             .join("state.vscdb")
     });
+    // 预检、风控和执行必须使用同一个绝对路径，否则从子目录传入相对
+    // `--db` 时可能漏掉父目录的 .diskwardenkeep 或租约保护。
+    let db_path = match std::path::absolute(&db_path) {
+        Ok(path) => path,
+        Err(e) => {
+            let message = format!("无法解析数据库绝对路径 {}: {e}", db_path.display());
+            if json {
+                println!("{}", serde_json::json!({"status":"failed", "message":message}));
+            } else {
+                eprintln!("{message}");
+            }
+            return 1;
+        }
+    };
     let (rules, gcfg) = match cfg.load_rules_strict().and_then(|r|cfg.load_guardian_config_strict().map(|g|(r,g))) {
         Ok(v) => v,
         Err(e) => { eprintln!("{e}"); return 2; }

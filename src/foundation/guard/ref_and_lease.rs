@@ -104,6 +104,22 @@ pub struct WhitelistGuard {
     globset: Option<GlobSet>,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::WhitelistGuard;
+    use std::fs;
+
+    #[test]
+    fn protected_glob_matches_nested_descendant() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nested = dir.path().join("dist").join("model.safetensors");
+        fs::create_dir_all(nested.parent().unwrap()).expect("mkdir");
+        fs::write(&nested, b"protected").expect("write");
+        let guard = WhitelistGuard::new(&["*.safetensors".into()]);
+        assert!(guard.match_tree(dir.path()).is_some());
+    }
+}
+
 impl WhitelistGuard {
     pub fn new(globs: &[String]) -> Self {
         Self {
@@ -127,10 +143,49 @@ impl WhitelistGuard {
             if let Ok(rd) = fs::read_dir(target) {
                 for entry in rd.flatten().take(120) {
                     let ename = entry.file_name().to_string_lossy().into_owned();
+                    if ename.eq_ignore_ascii_case(KEEP_MARKER_FILE)
+                        || ename.eq_ignore_ascii_case(LEASE_FILE)
+                    {
+                        continue;
+                    }
                     if gs.is_match(&ename) {
                         return Some(format!("目录内含白名单保护文件: {ename}"));
                     }
                 }
+            }
+        }
+        None
+    }
+
+    /// Recursively inspect a destructive target. A protected child must block
+    /// the whole operation because fast purge and staging can otherwise move
+    /// or remove its parent in one filesystem operation.
+    pub fn match_tree(&self, target: &Path) -> Option<String> {
+        if self.globset.is_none() {
+            return None;
+        }
+        let mut stack = vec![target.to_path_buf()];
+        while let Some(path) = stack.pop() {
+            let control_file = path.file_name().is_some_and(|n| {
+                n.to_string_lossy().eq_ignore_ascii_case(KEEP_MARKER_FILE)
+                    || n.to_string_lossy().eq_ignore_ascii_case(LEASE_FILE)
+            });
+            if !control_file {
+                if let Some(reason) = self.match_target(&path) {
+                    return Some(reason);
+                }
+            }
+            if !path.is_dir() || is_reparse_point(&path) {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&path) else {
+                return Some(format!("无法递归核验永久保护白名单: {}", path.display()));
+            };
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    return Some(format!("无法递归核验永久保护白名单: {}", path.display()));
+                };
+                stack.push(entry.path());
             }
         }
         None

@@ -76,7 +76,8 @@ pub struct CursorDbPruneResult {
     pub message: String,
 }
 
-/// 检查同目录 `agent-host-import-ledger.json` 是否已标记 Cursor 3.x 历史迁移完成 (`completed: true`)
+/// 检查同目录 `agent-host-import-ledger.json` 是否完整标记 Cursor 3.x 历史迁移完成。
+/// 只要存在未完成或无法解析的目标，就保守地返回 false。
 pub fn is_cursor_agent_host_migration_completed(db_path: &Path) -> bool {
     let Some(parent) = db_path.parent() else {
         return false;
@@ -88,12 +89,13 @@ pub fn is_cursor_agent_host_migration_completed(db_path: &Path) -> bool {
     let Ok(val) = serde_json::from_str::<JsonValue>(&raw) else {
         return false;
     };
-    if let Some(targets) = val.get("targets").and_then(JsonValue::as_object) {
-        return targets
+    let Some(targets) = val.get("targets").and_then(JsonValue::as_object) else {
+        return false;
+    };
+    !targets.is_empty()
+        && targets
             .values()
-            .any(|tv| tv.get("completed").and_then(JsonValue::as_bool) == Some(true));
-    }
-    false
+            .all(|tv| tv.get("completed").and_then(JsonValue::as_bool) == Some(true))
 }
 
 fn quote_ident(name: &str) -> String {
@@ -373,7 +375,7 @@ pub fn prune_and_rebuild_cursor_state_db(
             let mut stmt = src
                 .prepare(
                     "SELECT type, name, sql FROM sqlite_master \
-                     WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' \
+                     WHERE sql IS NOT NULL AND lower(substr(name, 1, 7)) <> 'sqlite_' \
                      ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 WHEN 'trigger' THEN 2 ELSE 3 END, rowid ASC;",
                 )
                 .map_err(|e| format!("读取 sqlite_master 失败: {e}"))?;

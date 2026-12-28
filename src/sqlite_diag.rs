@@ -143,10 +143,10 @@ fn inspect_hotspots(
             } else {
                 top_parts.into_iter().take(2).collect::<Vec<_>>().join(" / ")
             };
-            let migrated_note = db_path
-                .parent()
-                .map(|p| p.join("agent-host-import-ledger.json").is_file())
-                .unwrap_or(false);
+            let migrated_note =
+                crate::foundation::executor::cursor_db_prune::is_cursor_agent_host_migration_completed(
+                    db_path,
+                );
             if migrated_note {
                 summary = format!(
                     "空闲页仅 {}，主因为 {}；检测到 Cursor 3.x 已将历史迁移至 ~/.grok/agent-host-daemon（形成双份占用），切勿整文件删除以免丢失 ItemTable 登录与设置；⚠️ 注意：使用瘦身重建剥离 cursorDiskKV 后，传统 IDE 侧边栏将看不到旧对话（提示 Chat could not be loaded），全部已迁移内容需在 Cursor Agent Window 中查看",

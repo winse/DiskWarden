@@ -461,6 +461,11 @@ fn validate_relative_subpath(raw: &str, field_name: &str) -> Result<String, Stri
     {
         return Err(format!("{field_name} 禁止包含 `..` 或绝对根前缀: {raw}"));
     }
+    if p.components().count() == 1
+        && p.components().next().is_some_and(|c| matches!(c, Component::CurDir))
+    {
+        return Err(format!("{field_name} 必须指向工程根目录下的具体子目录: {raw}"));
+    }
     Ok(cleaned)
 }
 
@@ -1490,12 +1495,27 @@ pub fn upsert_rule(
         });
     }
 
+    // The preview may scan a large tree.  Refuse to write an old snapshot if
+    // another CLI/MCP writer changed rules.toml while that scan was running.
+    // Revalidate against the fresh snapshot before applying the mutation.
+    let refreshed_rules = config.load_rules_strict()?;
+    if serde_json::to_vec(&refreshed_rules).map_err(|e| e.to_string())?
+        != serde_json::to_vec(&rules).map_err(|e| e.to_string())?
+    {
+        return Err("rules.toml 在试扫期间已被修改，请重新读取后再提交".into());
+    }
+    rules = refreshed_rules;
+    let validated = validate_and_build(input, &rules)?;
+    let normalized_json = validated.to_json();
+    let rule_id = validated.rule_id();
+    let cat_code = validated.category().code().to_string();
+    let expected_rules = rules.clone();
     let action_taken = apply_validated_rule(&mut rules, &validated)?;
     let agent_tag = clean_owner_agent(input.owner_agent.as_deref())
         .unwrap_or_else(|| audit_source.to_string());
 
     let audit = AuditStore::new(config.history_db_path());
-    match config.save_rules(&rules) {
+    match config.save_rules_checked(&rules, Some(&expected_rules)) {
         Ok(()) => {
             let match_note = preview
                 .as_ref()
@@ -1657,6 +1677,7 @@ pub fn set_rule_enabled(
     };
 
     let mut rules = config.load_rules_strict()?;
+    let expected_rules = rules.clone();
     let now = Some(Utc::now().to_rfc3339());
     let mut matched: Option<(RuleCategory, Value)> = None;
 
@@ -1721,7 +1742,7 @@ pub fn set_rule_enabled(
 
     let rules_path = config.rules_path();
     config
-        .save_rules(&rules)
+        .save_rules_checked(&rules, Some(&expected_rules))
         .map_err(|e| format!("保存 rules.toml 失败: {e}"))?;
 
     let agent_tag = clean_owner_agent(owner_agent).unwrap_or_else(|| audit_source.to_string());
@@ -1783,6 +1804,7 @@ pub fn remove_rule(
     }
 
     let mut rules = config.load_rules_strict()?;
+    let expected_rules = rules.clone();
     let mut removed: Option<(RuleCategory, Value)> = None;
 
     if matches!(cat_filter, None | Some(RuleCategory::Custom)) {
@@ -1872,7 +1894,7 @@ pub fn remove_rule(
 
     let rules_path = config.rules_path();
     config
-        .save_rules(&rules)
+        .save_rules_checked(&rules, Some(&expected_rules))
         .map_err(|e| format!("保存 rules.toml 失败: {e}"))?;
 
     let agent_tag = clean_owner_agent(owner_agent).unwrap_or_else(|| audit_source.to_string());
@@ -1910,4 +1932,20 @@ pub fn describe_rule_tier_summary(tier: &str, action: &str) -> String {
     let t = RestoreCostTier::from_str_loose(tier);
     let a = GovernanceAction::from_str_loose(action);
     format!("{} / {}", t.label(), a.label())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_relative_subpath;
+
+    #[test]
+    fn retain_suffix_must_be_a_real_child_path() {
+        assert!(validate_relative_subpath(".", "target_rel_suffix").is_err());
+        assert!(validate_relative_subpath("./", "target_rel_suffix").is_err());
+        assert!(validate_relative_subpath(".\\.", "target_rel_suffix").is_err());
+        assert_eq!(
+            validate_relative_subpath(".dart_tool/flutter_build", "target_rel_suffix").unwrap(),
+            ".dart_tool/flutter_build"
+        );
+    }
 }

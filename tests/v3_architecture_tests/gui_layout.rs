@@ -712,6 +712,7 @@ fn make_headless_test_app(
         guardian_runs: Vec::new(),
         guardian_total_freed: 0,
         skill_targets: Vec::new(),
+        rules_disk_snapshot: RulesConfig::builtin(),
         rules_file_mtime: None,
         rules_dirty: false,
         rules_external_change_pending: false,

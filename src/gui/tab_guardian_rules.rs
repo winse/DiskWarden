@@ -1180,8 +1180,12 @@ impl DiskWardenApp {
                 self.rules_cfg.extra_workspace_roots.len(),
                 self.rules_cfg.protected_globs.len()
             );
-            match self.config.save_rules(&self.rules_cfg) {
+            match self
+                .config
+                .save_rules_checked(&self.rules_cfg, Some(&self.rules_disk_snapshot))
+            {
                 Ok(()) => {
+                    self.rules_disk_snapshot = self.rules_cfg.clone();
                     self.rules_file_mtime = self.config.rules_mtime();
                     self.rules_dirty = false;
                     self.rules_external_change_pending = false;
@@ -1199,6 +1203,10 @@ impl DiskWardenApp {
                     self.set_op_toast(msg, ACCENT_EMERALD_TEXT, Some(rep.operation_id), None);
                 }
                 Err(e) => {
+                    if e.to_string().contains("rules.toml 已在其他实例更改") {
+                        self.rules_external_change_pending = true;
+                        self.rules_file_mtime = self.config.rules_mtime();
+                    }
                     let msg = format!("保存规则失败: {e}");
                     let rep = audit.record_config_save(
                         "config_change",

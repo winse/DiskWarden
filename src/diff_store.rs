@@ -4,7 +4,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const UNDOABLE_STRATEGIES: &[&str] = &["ntfs_compress", "safe_quarantine", "relocate_junction"];
+const UNDOABLE_STRATEGIES: &[&str] = &[
+    "ntfs_compress",
+    "ntfs_lzx_compress",
+    "safe_quarantine",
+    "relocate_junction",
+];
 
 pub struct DiffStore {
     pub db_path: PathBuf,
@@ -127,7 +132,10 @@ impl DiffStore {
         };
         let mut changed = false;
         for item in &mut report.items {
-            if UNDOABLE_STRATEGIES.contains(&item.strategy.as_str()) && item.status == "success" {
+            if UNDOABLE_STRATEGIES.contains(&item.strategy.as_str())
+                && item.status == "success"
+                && !item.undone
+            {
                 item.undone = true;
                 changed = true;
             }

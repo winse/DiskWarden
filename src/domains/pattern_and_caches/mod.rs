@@ -7,7 +7,7 @@ use crate::foundation::executor::retain_trimmer::{
     META_RETAIN_ENTRY_GLOBS,
 };
 use crate::foundation::guard::{NodeGuardContext, SafetyGuard};
-use crate::foundation::platform_fs::{format_bytes, is_reparse_point};
+use crate::foundation::platform_fs::{format_bytes, is_reparse_point, normalize_path_key};
 use crate::foundation::rule_manager::expand_rule_path;
 use crate::foundation::scanner::{
     compile_globset, discover_workspace_targets, estimate_project_source_mtime, is_32_hex_hash, now_unix_secs,
@@ -747,7 +747,10 @@ fn build_temp_rule_node(
     }
 
     let mut node = GovernanceNode {
-        id: format!("r3:temp:{}", rule.id),
+        // The same rule can legitimately hit multiple TEMP roots.  Include
+        // the normalized root in the identity so history probing cannot drop
+        // one drive before preferred-drive ordering runs.
+        id: format!("r3:temp:{}:{}", rule.id, normalize_path_key(temp_dir)),
         ring: RingKind::PatternAndCaches,
         provider_id: rule.id.clone(),
         name: format!("{} ({} 项)", rule.name, ready_members.len()),

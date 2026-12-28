@@ -1,6 +1,6 @@
 //! Cursor replacements are restored only against the exact rebuilt image.
 use crate::foundation::audit_store::{AuditStore, TrashEntryRecord};
-use crate::foundation::executor::same_vol_trash::{lock_trash_entry, stage_locked};
+use crate::foundation::executor::same_vol_trash::{lock_trash_entry, rename_new, stage_locked};
 use crate::foundation::fingerprint::compute_full_blake3;
 use crate::foundation::platform_fs::{get_free_disk_bytes, is_reparse_point, volume_root};
 use chrono::Utc;
@@ -145,10 +145,22 @@ fn place(src: &Path, dst: &Path) -> Result<()> {
 
 fn write_marker(rec: &TrashEntryRecord, marker: &Marker) -> Result<()> {
     let path = marker_path(rec);
-    let mut f = File::create_new(&path).map_err(err)?;
-    f.write_all(&serde_json::to_vec(marker).map_err(err)?)
-        .map_err(err)?;
-    f.sync_all().map_err(err)
+    let tmp = path.with_file_name(format!(
+        ".{}.tmp-{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("cursor-restore"),
+        Uuid::new_v4().simple()
+    ));
+    let result = (|| -> Result<()> {
+        let mut f = File::create_new(&tmp).map_err(err)?;
+        f.write_all(&serde_json::to_vec(marker).map_err(err)?)
+            .map_err(err)?;
+        f.sync_all().map_err(err)?;
+        rename_new(&tmp, &path).map_err(err)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 // 原件第一次移走前在审计目录落盘，外部备份盘离线时仍能定位本地的两份库。
@@ -523,6 +535,16 @@ fn checked_backup(rec: &TrashEntryRecord, marker: &Path) -> Result<Marker> {
     Ok(m)
 }
 
+fn checked_recovery_plan_backup(audit: &AuditStore, rec: &TrashEntryRecord) -> Result<String> {
+    let plan = read_plan(audit, rec)?;
+    let backup = Path::new(&rec.trash_path);
+    check_idle(backup)?;
+    if verify_file(backup)? != plan.original_hash {
+        return Err("中断备份未通过恢复记录中的完整性和摘要核验，拒绝另存".into());
+    }
+    Ok(plan.original_hash)
+}
+
 fn restore(rec: &TrashEntryRecord, marker: &Path) -> Result<String> {
     let m = checked_backup(rec, marker)?;
     let dst = Path::new(&rec.original_path);
@@ -638,13 +660,15 @@ fn copy_as_new(audit: &AuditStore, rec: &TrashEntryRecord, dst: &Path) -> Result
     let dir = dst.parent().ok_or("缺少目标目录")?;
     require_new_destination(dst, rec)?;
     let src = Path::new(&rec.trash_path);
-    let hash = if rec.status == "needs_recovery" && !marker_path(rec).try_exists().map_err(err)? {
-        let plan = read_plan(audit, rec)?;
-        check_idle(src)?;
-        if verify_file(src)? != plan.original_hash {
-            return Err("中断备份未通过完整性和摘要核验，拒绝另存".into());
+    let hash = if rec.status == "needs_recovery" {
+        // 换库后 marker 可能只写入了一部分。只要恢复计划和备份仍能通过
+        // 摘要核验，就允许无覆盖另存，避免半写 marker 把安全恢复也锁死。
+        match marker_path(rec).try_exists().map_err(err)? {
+            true => checked_backup(rec, &marker_path(rec))
+                .map(|m| m.original_hash)
+                .or_else(|_| checked_recovery_plan_backup(audit, rec))?,
+            false => checked_recovery_plan_backup(audit, rec)?,
         }
-        plan.original_hash
     } else {
         checked_backup(rec, &marker_path(rec))?.original_hash
     };

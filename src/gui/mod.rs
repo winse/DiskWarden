@@ -196,6 +196,8 @@ pub struct DiskWardenApp {
     pub operation_detail_modal: Option<OperationDetailModalState>,
 
     // Guardian / Rules / Skill tab
+    /// 最近一次从磁盘加载或成功保存的规则基线，用于拒绝 GUI 草稿覆盖外部写入。
+    pub rules_disk_snapshot: RulesConfig,
     pub guardian_runs: Vec<GuardianRunRecord>,
     pub guardian_total_freed: u64,
     pub skill_targets: Vec<AgentSkillTarget>,
@@ -320,6 +322,7 @@ impl DiskWardenApp {
         let has_cached_snapshot = cached_report.is_some();
         let has_history_targets = history_summary.total_targets > 0;
 
+        let rules_disk_snapshot = rules_cfg.clone();
         let mut app = Self {
             config,
             rules_cfg,
@@ -355,6 +358,7 @@ impl DiskWardenApp {
             guardian_runs,
             guardian_total_freed,
             skill_targets,
+            rules_disk_snapshot,
             rules_file_mtime,
             rules_dirty: false,
             rules_external_change_pending: false,
@@ -534,6 +538,7 @@ impl DiskWardenApp {
             }
         };
         self.rules_cfg = rules;
+        self.rules_disk_snapshot = self.rules_cfg.clone();
         self.rules_file_mtime = mtime;
         self.rules_dirty = false;
         self.rules_external_change_pending = false;
