@@ -253,13 +253,7 @@ impl CleanupExecutor {
         // Permanent protected globs apply to every descendant. The shallow
         // node check is insufficient when a destructive operation removes an
         // entire directory in one call.
-        if matches!(
-            action,
-            GovernanceAction::FastPurge
-                | GovernanceAction::SameVolumeTrash
-                | GovernanceAction::RetainLatestN
-                | GovernanceAction::SafeQuarantine
-        ) {
+        if !matches!(action, GovernanceAction::ManualOnly) {
             if let Some(g) = guard {
                 let roots: Vec<&Path> = if node.member_paths.is_empty() {
                     vec![Path::new(&node.path)]

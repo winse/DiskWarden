@@ -127,6 +127,44 @@ fn nested_global_protected_glob_blocks_mcp_purge() {
 }
 
 #[test]
+fn nested_protected_glob_blocks_relocation_and_hardlink_mutations() {
+    use diskwarden::foundation::guard::{
+        docker_mount::DockerMountSnapshot, process_lock::ProcessSnapshot,
+        ref_and_lease::CrossRefIndex, SafetyGuard,
+    };
+    use diskwarden::foundation::{executor::{CleanupExecutor, GovernanceExecRequest}, types::{GovernanceAction, GovernanceNode, RingKind}};
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    let protected = root.join("nested/model.safetensors");
+    fs::create_dir_all(protected.parent().unwrap()).unwrap();
+    fs::write(&protected, vec![7; 4096]).unwrap();
+    let mut rules = test_config(tmp.path()).load_rules();
+    rules.protected_globs.push("*.safetensors".into());
+    let guard = SafetyGuard::for_testing(
+        ProcessSnapshot::from_records(Vec::new()),
+        DockerMountSnapshot::default(),
+        &rules.protected_globs,
+        CrossRefIndex::default(),
+    );
+    let exec = CleanupExecutor::new(test_config(tmp.path()), Default::default());
+    for action in [GovernanceAction::RelocateJunction, GovernanceAction::HardlinkDedup] {
+        let node: GovernanceNode = serde_json::from_value(json!({
+            "id":"protected-mutation", "provider_id":"test", "path":root,
+            "name":"protected workspace", "ring":RingKind::AgentSprawl,
+            "recommended_action":action, "disk_bytes":4096
+        })).unwrap();
+        let report = exec.execute_batch(
+            &[GovernanceExecRequest { node, action, destination: None }],
+            Some(&guard),
+            false,
+        );
+        assert_eq!(report.items[0].status, "skipped", "{action:?}: {report:?}");
+        assert!(protected.exists(), "{action:?} removed protected content");
+    }
+}
+
+#[test]
 fn legacy_lease_glob_still_protects_nested_delivery() {
     let tmp = tempdir().unwrap();
     let cfg = test_config(tmp.path());
